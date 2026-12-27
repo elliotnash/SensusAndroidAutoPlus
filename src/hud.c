@@ -6,15 +6,25 @@
  * own language: its FunctionDB server, a synchronous RPC over a named shared-memory queue (slot 14) plus named
  * kernel events, the same mechanism the car's HMIManager uses.
  *
- * Two messages make one arrow, both found by reverse-engineering DIMManager:
+ * Two messages drive the arrow, both found by reverse-engineering DIMManager:
  *   - a "guide"  (funcID 0x000E000D, DimTbTCreatePicture): a TbTPic_ManeuverIcon + four sibling objects. It
- *     tells DimManager which built-in glyph to rasterize and under which key (routeSeqNo, crossNo). DimManager's
- *     render thread drains it on a <=500 ms poll and rasterizes the glyph into its read-table.
- *   - an "arrow" (funcID 0x000E0004, TbTArea): item list that references that key (type 0x2X items) plus plain
- *     text items (distance, road name). The display gate drops any arrow whose keyed glyph is not rasterized
- *     yet, so we wait ~1 s between the guide and the arrow, and send the arrow twice ~500 ms apart - the first
- *     send can still catch the slot mid-rasterize (painting the previous glyph); the second always lands after
- *     another poll and corrects it.
+ *     tells DimManager which built-in glyph to rasterize and under which key (routeSeqNo, crossNo). Its render
+ *     thread drains the request on a <=500 ms poll and rasterizes the glyph into a read-table slot, where it
+ *     then persists until the slot is overwritten or deleted.
+ *   - an "arrow" (funcID 0x000E0004, TbTArea): an item list that references that key (type 0x2X glyph items)
+ *     plus plain text items (distance, road name). The cluster is a STICKY display: a frame that passes the
+ *     display gate holds on screen until a newer one replaces it - there is no timeout. The gate passes a keyed
+ *     arrow only once its glyph is rasterized; a trailer crossNo of 0xFFFFFFFF passes unconditionally, which we
+ *     use for an arrow-less "neutral" frame that still holds the nav layout (speed and limit split to the sides).
+ *
+ * Because one slot is reused for every maneuver, a plain re-guide serves the PREVIOUS glyph until the new one
+ * finishes rendering. So on a maneuver change we (1) delete the slot, so a keyed arrow is dropped rather than
+ * painting the old direction, (2) guide the new glyph, (3) show a neutral frame at once - it holds the nav
+ * layout (with the text, no arrow) while the glyph renders, and being sticky it masks the old arrow immediately.
+ * Then we re-send the keyed arrow on a short heartbeat: the gate drops it until the glyph is ready, then shows
+ * it. Net on screen: old arrow -> brief neutral -> correct arrow, never the wrong direction. A straight/arrive
+ * maneuver has no turn glyph, so we simply keep the neutral refreshed, which holds the nav layout the whole way.
+ *
  * The HUD turn DIRECTION is the ManeuverIcon field routeDir (word 72): a 22.5 deg/step angle clockwise from
  * straight, snapped to the nearest glyph - 0 straight, 2 slight right, 4 right, 6 sharp right, 10 sharp left,
  * 12 left, 14 slight left (180 deg / U-turn has no glyph). The maneuver CLASS is symbolType (word 70): 1 a
@@ -24,7 +34,7 @@
  * The transport is the proven one (RE'd on the car): take the queue mutex, write only when the queue is idle
  * (syncWord 0), lay the message down, raise the server's wake event, then run the 1->2->4->0 flip handshake
  * and self-heal if the server never answers - so a bad moment can only cost one dropped frame, never a hung
- * DimManager. We own one fixed read-table slot and update it in place as the maneuver changes.
+ * DimManager.
  *
  * Off by the "head_up_display" setting. The car must have a HUD (this does nothing visible otherwise) and the
  * phone must be guiding. */
@@ -149,6 +159,7 @@ static const DWORD CLEAR[] = {
 #define ITEMS 10
 static const DWORD IT_ID[16]   = { 1,2,3,4,5,6,7,8,9,10, 0,0,0,0,0,0 };
 static const DWORD IT_TYPE[16] = { 1,1,1,0x21,0x26,0x27,0,1,0x2A,0x2C, 0,0,0,0,0,0 };
+static const DWORD IT_TYPE_NEUTRAL[16] = { 1,1,1,0,0,0,0,1,0,0, 0,0,0,0,0,0 };  /* same text, glyph items off */
 static const DWORD IT_ALIGN[16]= { 0,0,0,1,1,1,1,1,1,1, 0,0,0,0,0,0 };
 static const DWORD IT_TRUN[16] = { 1,1,1,1,1,1,1,1,1,1, 0,0,0,0,0,0 };
 #define NAME_NEXT 0                                    /* "Next:" label */
@@ -285,8 +296,10 @@ static int hud_guide(DWORD symbolType, DWORD routeDir, DWORD connectDir, DWORD c
   return hud_inject(g, GUIDE_WORDS);
 }
 
-/* ---- inject one arrow: the keyed glyph items plus the live text ---- */
-static int hud_arrow(const char *dist, const char *road)
+/* ---- build one TbTArea and inject it: the text items (always) plus, for an arrow, the keyed glyph items.
+ * crossNo is the trailer key: HUD_CROSS keys the glyph to our slot (the gate shows it only once the glyph is
+ * rasterized); 0xFFFFFFFF tells the gate to show the frame unconditionally, for the arrow-less neutral layout. */
+static int hud_tbt(const char *dist, const char *road, const DWORD *it_type, DWORD crossNo)
 {
   static DWORD a[6 + 6 * 16 + 16 * 128 + 5];           /* header + six 16-arrays + sixteen names + trailer */
   static u16 names16[16][180];
@@ -307,21 +320,36 @@ static int hud_arrow(const char *dist, const char *road)
   a[w++] = ITEMS;                                       /* numberOfItems */
   a[w++] = 1;                                           /* Item presence marker */
   for (i = 0; i < 16; i++) a[w++] = IT_ID[i];
-  for (i = 0; i < 16; i++) a[w++] = IT_TYPE[i];
+  for (i = 0; i < 16; i++) a[w++] = it_type[i];
   for (i = 0; i < 16; i++) a[w++] = IT_ALIGN[i];
   for (i = 0; i < 16; i++) a[w++] = IT_TRUN[i];
   for (i = 0; i < 16; i++) a[w++] = 0;                  /* select */
   for (i = 0; i < 16; i++) a[w++] = (DWORD)len[i];      /* value = each name's character count */
   for (i = 0; i < 16; i++) put_name(a, &w, names16[i], len[i]);
   a[w++] = HUD_ROUTE;                                  /* trailer: routeSeqNo */
-  a[w++] = HUD_CROSS;                                  /* tbtInfoCrossNo */
+  a[w++] = crossNo;                                    /* tbtInfoCrossNo: HUD_CROSS keyed, 0xFFFFFFFF unconditional */
   a[w++] = 0xFFFFFFFF;                                 /* notGuideTbtInfoNo */
   a[w++] = 0;                                           /* ambRoadNum */
   a[w++] = 1;                                           /* isApproachingTbT */
   return hud_inject(a, (DWORD)w);
 }
 
+/* the arrow: keyed glyph items, shown by the gate only once the glyph is rasterized under our slot */
+static int hud_arrow(const char *dist, const char *road)   { return hud_tbt(dist, road, IT_TYPE, HUD_CROSS); }
+/* the neutral nav layout: the same text, no glyph item, shown unconditionally - holds the layout, no arrow */
+static int hud_neutral(const char *dist, const char *road) { return hud_tbt(dist, road, IT_TYPE_NEUTRAL, 0xFFFFFFFFu); }
+
 static int hud_clear(void) { return hud_inject(CLEAR, CLEAR_WORDS); }
+
+/* drop our read-table slot (DimTbTDeleteRoutePicture) so that, mid re-guide, a keyed arrow is dropped by the
+ * gate instead of painting the slot's previous (now wrong) glyph. The new glyph re-renders under the same key. */
+static int hud_delete_route(void)
+{
+  DWORD d[2];
+  d[0] = 0x000E000F;                                   /* DimTbTDeleteRoutePicture */
+  d[1] = HUD_ROUTE;                                    /* routeSeqNo */
+  return hud_inject(d, 2);
+}
 
 /* ---- an Android Auto maneuver -> the glyph fields. routeDir drives the HUD arrow; crossInfoDspDir drives the
  * cluster arrow on units that show the TBT area on the driver display. No HUD glyph exists for a U-turn, so it
@@ -351,13 +379,20 @@ static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
   }
 }
 
+/* how the thread paces a maneuver: wait this long after a guide before showing the keyed arrow (the glyph
+ * render runs async on DimManager's <=500 ms poll), then re-assert the current frame on this heartbeat. The
+ * cluster is sticky (a frame holds until replaced, no timeout), so the heartbeat just keeps a passing frame
+ * flowing - it holds the nav layout and picks up the new glyph the instant it finishes rendering. */
+#define HUD_RENDER_MS  1200u
+#define HUD_REFRESH_MS  700u
+
 /* ---- the thread ---- */
 static DWORD hud_thread(void *unused)
 {
   static ui_state u;
   static char last_dist[64], last_road[176];
-  int active = 0, last_sign = -1;
-  DWORD arrow_at = 0;
+  int active = 0, last_sign = -1, armed = 0, turning = 0;
+  DWORD guide_at = 0, frame_at = 0;
   (void)unused;
 
   for (;; Sleep(300)) {
@@ -375,24 +410,38 @@ static DWORD hud_thread(void *unused)
     }
 
     int text_changed = !str_eq(u.distance, last_dist) || !str_eq(u.turn, last_road);
-    if (!active || sign != last_sign) {                 /* a new maneuver: set the glyph, let it rasterize, draw */
+    DWORD now = GetTickCount();
+
+    if (!active || sign != last_sign) {                 /* a new maneuver: clear the old glyph, guide, show neutral */
       DWORD sym, rdir, cdir, cdsp;
       map_dir(sign, &sym, &rdir, &cdir, &cdsp);
       LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s", sign, sym, rdir, u.distance, u.turn);
-      hud_guide(sym, rdir, cdir, cdsp);
-      Sleep(active ? 1000u : 1200u);                    /* let the render thread rasterize (<=500 ms poll); a touch longer the first, cold time */
-      hud_arrow(u.distance, u.turn);                    /* two sends ~500 ms apart: the first can still race the rasterize and paint the */
-      Sleep(500);                                       /* previous glyph, the second lands after another poll and corrects it (proven on the car) */
-      hud_arrow(u.distance, u.turn);
-      arrow_at = GetTickCount();
+      hud_delete_route();                               /* drop the stale glyph so a keyed arrow can't paint the old direction */
+      hud_guide(sym, rdir, cdir, cdsp);                 /* start rasterizing the new glyph into the same slot */
+      hud_neutral(u.distance, u.turn);                  /* hold the nav layout (text, no arrow) while it renders; masks the old arrow now */
+      guide_at = frame_at = now;
+      armed = 0;
+      turning = (rdir != 0);                            /* straight/merge/arrive have no turn glyph: stay on neutral */
       active = 1; last_sign = sign;
       fmt(last_dist, sizeof last_dist, "%s", u.distance);
       fmt(last_road, sizeof last_road, "%s", u.turn);
-    } else if (text_changed && GetTickCount() - arrow_at >= 500u) {   /* same turn, nearer: just the text */
-      hud_arrow(u.distance, u.turn);
-      arrow_at = GetTickCount();
-      fmt(last_dist, sizeof last_dist, "%s", u.distance);
-      fmt(last_road, sizeof last_road, "%s", u.turn);
+    } else if (turning && !armed) {                     /* a turn, glyph still rendering: keep the neutral fresh, then arm the arrow */
+      if (text_changed) { hud_neutral(u.distance, u.turn); frame_at = now;
+                          fmt(last_dist, sizeof last_dist, "%s", u.distance);
+                          fmt(last_road, sizeof last_road, "%s", u.turn); }
+      if (now - guide_at >= HUD_RENDER_MS) { hud_arrow(u.distance, u.turn); frame_at = now; armed = 1; }
+    } else if (turning) {                               /* a turn, arrow armed: heartbeat it (dropped -> the held neutral stays until the glyph lands) */
+      if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
+        hud_arrow(u.distance, u.turn); frame_at = now;
+        fmt(last_dist, sizeof last_dist, "%s", u.distance);
+        fmt(last_road, sizeof last_road, "%s", u.turn);
+      }
+    } else {                                            /* straight/arrive: heartbeat the neutral to hold the nav layout, no arrow */
+      if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
+        hud_neutral(u.distance, u.turn); frame_at = now;
+        fmt(last_dist, sizeof last_dist, "%s", u.distance);
+        fmt(last_road, sizeof last_road, "%s", u.turn);
+      }
     }
   }
   return 0;

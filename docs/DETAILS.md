@@ -116,22 +116,28 @@ navigation guidance, which the unit's `DIMManager.exe` draws itself from built-i
 DIMManager's own language (`src/hud.c`): its FunctionDB server, a small shared-memory mailbox with named locks and wake events, the same path the unit's
 own HMI uses for the factory navigation.
 
-One turn is two messages. First a *guide* that names which built-in glyph to draw and under which key; the unit's render thread picks it up within half a
-second and draws the glyph into its table. Then, about a second later, an *arrow* that points at that key and carries the distance and the road as text. The
-direction is an angle field on the guide, in steps of 22.5 degrees clockwise from straight, snapped to the nearest glyph the unit has: straight, slight,
-normal and sharp to each side. An Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph to the roundabout class; a U-turn, which
-has no glyph, takes the nearest sharp turn. The arrow text is the same distance and road the driver display shows.
+The display is sticky — whatever last passed its gate stays on screen until something replaces it, with no timeout — and the app owns a single glyph key that
+it reuses for every turn. So each new maneuver is a few messages. First the app *deletes* the old glyph, because the key still points at the previous turn's
+arrow until the new one finishes drawing; it sends a *guide* that names which built-in glyph to draw under that key; and it at once shows a *neutral* frame
+that holds the navigation layout with the distance and road as text but no arrow. The unit's render thread draws the new glyph within about a second; until it
+is ready the keyed *arrow* is dropped and the neutral holds, and the moment it is ready the arrow appears — so the windshield goes previous arrow → brief
+no-arrow → the correct arrow, never a wrong direction. The arrow is re-sent on a short heartbeat to keep the layout up. The direction is an angle field on the
+guide, in steps of 22.5 degrees clockwise from straight, snapped to the nearest glyph the unit has: straight, slight, normal and sharp to each side. An
+Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph to the roundabout class; a U-turn, which has no glyph, takes the nearest sharp
+turn. A plain "continue straight" has no turn glyph either, so it simply holds the neutral layout. The arrow text is the same distance and road the driver
+display shows.
 
 The mailbox is shared with the unit's own HMI, so the app takes the lock, writes only when the box is idle, wakes the server and runs its handshake, and
 puts the box back to idle if the server does not answer — so a bad moment costs one dropped frame, never a stuck HMI. In the log, `[hud]` lines say which
 maneuver was sent and whether the server took it. Anything unexpected is cleared by a restart of the car.
 
-**How far it has got.** The mechanism was read out of `DIMManager.exe` and confirmed on a car (an XC60 of 2019, parked, engine on) with a separate test
-tool, which drew the factory arrow on the windshield with the car's own navigation off. **This in-app version has not been driven yet.** Three things are
-known-rough and wait on a drive: the guide is a real captured one with only its direction and key changed, and its lane markings are turned off for now (the
-lane count and arrays are zeroed), to be filled from the phone next; when guidance ends the arrow is cleared by the "Calculating" frame,
-which blanks it but leaves the HUD in the navigation layout, because the value that leaves that layout cleanly is only knowable from a live capture; and the
-roundabout and U-turn glyphs are approximate. If you try it, send the [log](#logs) with the `[hud]` lines.
+**How far it has got.** The mechanism was read out of `DIMManager.exe`, confirmed on a car (an XC60 of 2019, parked, engine on) with a separate test tool, and
+driven in the app. The first drives showed two problems — the arrow briefly flashed the previous turn's direction, and between turns the display fell out of
+the navigation layout — which the delete / neutral / heartbeat handling above is meant to fix; a further drive will confirm. Known-rough and still open: the
+guide is a real captured one with only its direction and key changed, and its lane markings are turned off for now (the lane count and arrays are zeroed), to
+be filled from the phone next; when guidance ends the arrow is cleared by the "Calculating" frame, which blanks it but leaves the HUD in the navigation layout,
+because the value that leaves that layout cleanly is only knowable from a live capture; and the roundabout and U-turn glyphs are approximate. If you try it,
+send the [log](#logs) with the `[hud]` lines.
 
 ## The small view
 Above the phone's picture, where the car itself takes the touches, stands the next turn while the phone guides (sign, distance, road), otherwise the song with its cover, otherwise the name of the app.
