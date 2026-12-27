@@ -4,7 +4,7 @@
 > Yes, this is almost entirely written by an LLM. Do with that what you will.
 
 Android Auto on the full screen of Volvo Sensus head units with software 3.2, by cable or Wi-Fi, with picture, touch, music and spoken directions,
-and the song or the next turn on the driver display.
+and the song or the next turn on the driver display — and, on a car with one, the turn as an arrow on the [windshield head-up display](docs/DETAILS.md#the-head-up-display).
 It is an app of its own and changes nothing in the car's system.
 
 > [!CAUTION]

@@ -108,6 +108,31 @@ of the map when it is told so; sign, distance and street are drawn by the app in
 `map_card = 1`, 1.6 is asked for and the phone draws its card. **A 3.1 and a 3.2 have the same look**: the same is asked of the phone, and `src/plane.c` lays our card, with the car's own arrows from the unit's file `DIMTbT.symb` where they can be read, into the
 picture as it paints it. That was tried on a PC only. If the map cannot be shown, the log says why in lines with `[cluster]` and `[surface]`, and the rest goes on without it.
 
+## The head-up display
+On a car with the windshield head-up display, `head_up_display = 1` in `settings.txt` puts the next turn there as an arrow while the phone guides, the way
+the car's own navigation does. Off by default (`0`); it changes at once. The driver display and the HUD are fed in two quite different ways, so this is
+separate from the driver-display turn above: the display takes the turn through the media now-playing call, which never reaches the HUD. The HUD shows
+navigation guidance, which the unit's `DIMManager.exe` draws itself from built-in arrow glyphs, and there is no app call for it. So the app speaks
+DIMManager's own language (`src/hud.c`): its FunctionDB server, a small shared-memory mailbox with named locks and wake events, the same path the unit's
+own HMI uses for the factory navigation.
+
+One turn is two messages. First a *guide* that names which built-in glyph to draw and under which key; the unit's render thread picks it up within half a
+second and draws the glyph into its table. Then, about a second later, an *arrow* that points at that key and carries the distance and the road as text. The
+direction is an angle field on the guide, in steps of 22.5 degrees clockwise from straight, snapped to the nearest glyph the unit has: straight, slight,
+normal and sharp to each side. An Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph to the roundabout class; a U-turn, which
+has no glyph, takes the nearest sharp turn. The arrow text is the same distance and road the driver display shows.
+
+The mailbox is shared with the unit's own HMI, so the app takes the lock, writes only when the box is idle, wakes the server and runs its handshake, and
+puts the box back to idle if the server does not answer — so a bad moment costs one dropped frame, never a stuck HMI. In the log, `[hud]` lines say which
+maneuver was sent and whether the server took it. Anything unexpected is cleared by a restart of the car.
+
+**How far it has got.** The mechanism was read out of `DIMManager.exe` and confirmed on a car (an XC60 of 2019, parked, engine on) with a separate test
+tool, which drew the factory arrow on the windshield with the car's own navigation off. **This in-app version has not been driven yet.** Three things are
+known-rough and wait on a drive: the guide is a real captured one with only its direction and key changed, and it still carries that capture's lane bar, so
+a lane graphic may show under the arrow until the lane fields are filled from the phone; when guidance ends the arrow is cleared by the "Calculating" frame,
+which blanks it but leaves the HUD in the navigation layout, because the value that leaves that layout cleanly is only knowable from a live capture; and the
+roundabout and U-turn glyphs are approximate. If you try it, send the [log](#logs) with the `[hud]` lines.
+
 ## The small view
 Above the phone's picture, where the car itself takes the touches, stands the next turn while the phone guides (sign, distance, road), otherwise the song with its cover, otherwise the name of the app.
 
@@ -133,7 +158,8 @@ phone the app cannot find on its own — not the network's gateway, not a usual 
 `from_car_start` 0/1/2 (only the [build for the 3.0](#beside-the-cars-own-android-auto): the service that keeps the car's own Android Auto from the phone while the app is closed. 0: on an IHU 3.0 only, 1: on, 2: off),
 `pictures_ahead` 1-10, `decoder_30` 0/1 (an IHU 3.0; 1: the test decoder `vdp.c`), `protocol` 1-7 (version 1.x; with the live map see above), `map_card` 0/1 (1: the phone draws the next turn into the live map itself), `card_transparency` 0-100 (percent, of our card there; also *Transparency* on the settings page),
 `live_map_dpi` 80-240 (how large the phone draws things on the live map, 140 unless set; smaller is smaller; our card with the turn keeps its size), `map_theme` 0/1/2 (the driver display's map by day and night as the car, always light, always dark; seen to work with a Pixel 10, other phones have not been tried),
-`hide_clock` 0/1, `right_hand_drive` 0/1, `bluetooth_address`, `keep_pictures` 0/1, `full_screen` 0/1, `small_layout` 0/1 (0: the phone is not asked to fit into the small view)
+`hide_clock` 0/1, `right_hand_drive` 0/1, `bluetooth_address`, `keep_pictures` 0/1, `full_screen` 0/1, `small_layout` 0/1 (0: the phone is not asked to fit into the small view),
+`head_up_display` 0/1 (1: the next turn as an arrow on the windshield head-up display while the phone guides; needs a car with one; [see above](#the-head-up-display))
 
 ## Logs
 `\HDD3\homebrew\logs\AAProdigy\view.log`, the folder all homebrew apps share. Nothing is written to a USB stick. The service writes a few lines per drive to
@@ -150,4 +176,4 @@ Windows CE 7 and Qt 5.1, so its protocol and pages are written anew here.
 `python build.py car <XX>` makes `build/car/*.vbf`, `python build.py car <XX> 3.0` the 3.0 build in `build/car-3.0`. `python tests/run.py` runs every test (`tests/vdp_same.py` only with a ROM image of your own, see there; needs `pip install "unicorn>=2" pillow PySide6-Essentials ziglang`, and OpenSSL).
 
 `core/` is the protocol and has nothing of the unit in it; `src/usb.c` and `src/net.c` are the two links, `video.c`, `graph30.c` (the 3.0's picture), `vdp.c` and `screen.c` the picture, `cluster.c` the map on the driver display, `sound.c` and `mic.c`
-the sound, `car.c` driving and night, `wheel.c` the voice button, `shell.cpp` the window. `service/service.c` is the second program of the 3.0 build, there from the start of the car.
+the sound, `car.c` driving and night, `wheel.c` the voice button, `hud.c` the windshield head-up display, `shell.cpp` the window. `service/service.c` is the second program of the 3.0 build, there from the start of the car.
