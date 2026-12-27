@@ -131,9 +131,11 @@ static const DWORD GUIDE[] = {
 };
 #define GUIDE_WORDS (DWORD)(sizeof GUIDE / sizeof GUIDE[0])
 
-/* ---- the known-good "Calculating..." TbTArea (funcID 0x000E0004, crossNo 0xFFFFFFFF = show unconditionally).
- * Used to clear our arrow when guidance stops: it blanks the glyph and leaves the HUD in the nav layout. A
- * cleaner "leave the nav layout" needs a deactivation code that is only knowable from a live capture. */
+/* ---- a known-good captured TbTArea (funcID 0x000E0004; trailer crossNo 0xFFFFFFFF = the gate's unconditional
+ * show). At guidance end hud_deactivate() replays it with Header actId 0 and numberOfItems 0: DimManager reads
+ * act=0 / deact=<the TBT screen id, 1> as a DEACTIVATE (its own hide path, hideDimNotificationNoEnc, emits the
+ * area's chart that way), so the HUD and DIM leave the nav layout and return to their normal view instead of
+ * sticking in it. The captured "Calculating..." text at the tail stays in the buffer but is unused when N=0. */
 static const DWORD CLEAR[] = {
   0x000E0004,0x16A416F0,0x00000001,0x00000001,0x0000000A,0x16A45A00,0x00000001,0x00000002,
   0x00000003,0x00000004,0x00000005,0x00000006,0x00000007,0x00000008,0x00000009,0x0000000A,
@@ -341,7 +343,17 @@ static int hud_arrow(const char *dist, const char *road)   { return hud_tbt(dist
 /* the neutral nav layout: the same text, no glyph item, shown unconditionally - holds the layout, no arrow */
 static int hud_neutral(const char *dist, const char *road) { return hud_tbt(dist, road, IT_TYPE_NEUTRAL, 0xFFFFFFFFu); }
 
-static int hud_clear(void) { return hud_inject(CLEAR, CLEAR_WORDS); }
+/* leave the nav layout at guidance end: the captured frame with Header actId->0 and numberOfItems->0, which
+ * DimManager reads as a deactivate of the TBT screen (deactId stays 1 = the screen id; crossNo 0xFFFFFFFF in
+ * the trailer keeps the display gate passing, else the frame is dropped and nothing changes). */
+static int hud_deactivate(void)
+{
+  static DWORD d[CLEAR_WORDS];
+  memcpy(d, CLEAR, sizeof d);
+  d[2] = 0;                                              /* CLEAR[2] = Header tbtTypeActivationIdentifier: 1 -> 0 */
+  d[4] = 0;                                              /* CLEAR[4] = numberOfItems: 10 -> 0 */
+  return hud_inject(d, CLEAR_WORDS);
+}
 
 /* drop our read-table slot (DimTbTDeleteRoutePicture) so that, mid re-guide, a keyed arrow is dropped by the
  * gate instead of painting the slot's previous (now wrong) glyph. The new glyph re-renders under the same key. */
@@ -398,7 +410,7 @@ static DWORD hud_thread(void *unused)
   (void)unused;
 
   for (;; Sleep(300)) {
-    if (!g_set.hud) { if (active && q_ready) hud_clear(); active = 0; last_sign = -1; continue; }
+    if (!g_set.hud) { if (active && q_ready) hud_deactivate(); active = 0; last_sign = -1; continue; }
     if (!hud_open()) continue;                          /* the HMI is not up yet; try again */
 
     session_ui(&u);
@@ -406,8 +418,8 @@ static DWORD hud_thread(void *unused)
     int want = u.stage == AA_RUNNING && u.guiding && sign;
 
     if (!want) {
-      if (active) { hud_clear(); active = 0; last_sign = -1; last_dist[0] = last_road[0] = 0;
-                    LOG("[hud] guidance ended: the arrow is cleared"); }
+      if (active) { hud_deactivate(); active = 0; last_sign = -1; last_dist[0] = last_road[0] = 0;
+                    LOG("[hud] guidance ended: the nav layout is deactivated"); }
       continue;
     }
 

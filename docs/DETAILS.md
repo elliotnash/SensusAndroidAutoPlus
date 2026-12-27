@@ -132,12 +132,14 @@ puts the box back to idle if the server does not answer — so a bad moment cost
 maneuver was sent and whether the server took it. Anything unexpected is cleared by a restart of the car.
 
 **How far it has got.** The mechanism was read out of `DIMManager.exe`, confirmed on a car (an XC60 of 2019, parked, engine on) with a separate test tool, and
-driven in the app. The first drives showed two problems — the arrow briefly flashed the previous turn's direction, and between turns the display fell out of
-the navigation layout — which the delete / neutral / heartbeat handling above is meant to fix; a further drive will confirm. Known-rough and still open: the
-guide is a real captured one with only its direction and key changed, and its lane markings are turned off for now (the lane count and arrays are zeroed), to
-be filled from the phone next; when guidance ends the arrow is cleared by the "Calculating" frame, which blanks it but leaves the HUD in the navigation layout,
-because the value that leaves that layout cleanly is only knowable from a live capture; and the roundabout and U-turn glyphs are approximate. If you try it,
-send the [log](#logs) with the `[hud]` lines.
+driven in the app. The first drive after this rework fixed two problems seen earlier — the arrow briefly flashed the previous turn's direction, and between turns the display
+fell out of the navigation layout — and a later drive confirmed it: the layout now holds the whole route, the way the car's own navigation does. Two smaller
+things from that drive have follow-up fixes awaiting another drive: an occasional one-frame blink at a turn (the old glyph was dropped a moment before its
+replacement was shown — now the arrow-less layout is put up first, so nothing flashes empty), and guidance end, which used to stay in the navigation layout
+showing "Calculating…" and now sends a deactivation (the captured frame with the show flag cleared and no items) to leave it. Still rough: the guide is a real
+captured one with only its direction and key changed, and its lane markings are turned off for now (the lane count and arrays are zeroed), to be filled from the
+phone next; a U-turn shows the nearest sharp turn (the real U-turn glyph is a separate maneuver class, not yet wired); and the car's trick of hiding a far turn
+on the windshield while still naming it on the driver display is not copied. If you try it, send the [log](#logs) with the `[hud]` lines.
 
 ## The small view
 Above the phone's picture, where the car itself takes the touches, stands the next turn while the phone guides (sign, distance, road), otherwise the song with its cover, otherwise the name of the app.
