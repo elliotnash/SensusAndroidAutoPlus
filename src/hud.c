@@ -53,10 +53,18 @@ static const wchar_t WAKE_NAME[]     = L"EVHANDLER_EVNAME_DIMMANAGER.EXE";    /*
 #define W_CONNDIR   71u
 #define W_ROUTEDIR  72u
 #define W_CROSSDSP  76u
+/* The fifth packed object is TbTPic_LaneInfo; the five objects sum to 356 words, so LaneInfo is wire words
+ * 260..361. laneCnt sits 32 words in (after its two 16-int arrays) = word 292 (the capture's value is 3, the
+ * lane bar seen under the arrow), then three capacity-16 lane arrays at words 297..344 (per-lane available,
+ * route and highlight). To draw no lane bar we zero laneCnt and those arrays; the baked family-10 item that
+ * gates the bar stays in place. Real lane markings from the phone (u.lanes) are the next step. */
+#define W_LANECNT   292u
+#define W_LANEARR   297u                               /* available[16], route[16], highlight[16] = 48 words */
 
 /* ---- a real captured guide (funcID 0x000E000D), routeSeqNo 0xB3BB crossNo 1, a right turn (symbolType 1,
  * routeDir 4). We keep the whole composite (ManeuverIcon + ThreeImagesArea + RoadNumberIcon + ExitNumberIcon
- * + LaneInfo) by value and override only the direction/key scalars; the rest is a working, accepted frame.
+ * + LaneInfo) by value and override only the direction/key scalars (and zero the lane count); the rest is a
+ * working, accepted frame.
  * The presence-marker words (0x1E37....) are a foreign heap address the receiver treats as present/absent,
  * never dereferences, so replaying them is safe. */
 static const DWORD GUIDE[] = {
@@ -270,6 +278,8 @@ static int hud_guide(DWORD symbolType, DWORD routeDir, DWORD connectDir, DWORD c
   g[W_CONNDIR]  = connectDir;
   g[W_ROUTEDIR] = routeDir;
   g[W_CROSSDSP] = crossDsp;
+  g[W_LANECNT] = 0;                                    /* no lane bar yet; AA lanes come next */
+  { int k; for (k = 0; k < 48; k++) g[W_LANEARR + k] = 0; }
   return hud_inject(g, GUIDE_WORDS);
 }
 

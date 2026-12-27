@@ -128,8 +128,8 @@ maneuver was sent and whether the server took it. Anything unexpected is cleared
 
 **How far it has got.** The mechanism was read out of `DIMManager.exe` and confirmed on a car (an XC60 of 2019, parked, engine on) with a separate test
 tool, which drew the factory arrow on the windshield with the car's own navigation off. **This in-app version has not been driven yet.** Three things are
-known-rough and wait on a drive: the guide is a real captured one with only its direction and key changed, and it still carries that capture's lane bar, so
-a lane graphic may show under the arrow until the lane fields are filled from the phone; when guidance ends the arrow is cleared by the "Calculating" frame,
+known-rough and wait on a drive: the guide is a real captured one with only its direction and key changed, and its lane markings are turned off for now (the
+lane count and arrays are zeroed), to be filled from the phone next; when guidance ends the arrow is cleared by the "Calculating" frame,
 which blanks it but leaves the HUD in the navigation layout, because the value that leaves that layout cleanly is only knowable from a live capture; and the
 roundabout and U-turn glyphs are approximate. If you try it, send the [log](#logs) with the `[hud]` lines.
 
