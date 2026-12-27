@@ -18,12 +18,14 @@
  *     use for an arrow-less "neutral" frame that still holds the nav layout (speed and limit split to the sides).
  *
  * Because one slot is reused for every maneuver, a plain re-guide serves the PREVIOUS glyph until the new one
- * finishes rendering. So on a maneuver change we (1) delete the slot, so a keyed arrow is dropped rather than
- * painting the old direction, (2) guide the new glyph, (3) show a neutral frame at once - it holds the nav
- * layout (with the text, no arrow) while the glyph renders, and being sticky it masks the old arrow immediately.
- * Then we re-send the keyed arrow on a short heartbeat: the gate drops it until the glyph is ready, then shows
- * it. Net on screen: old arrow -> brief neutral -> correct arrow, never the wrong direction. A straight/arrive
- * maneuver has no turn glyph, so we simply keep the neutral refreshed, which holds the nav layout the whole way.
+ * finishes rendering. So on a maneuver change we (1) show a neutral frame at once - slot-independent (crossNo
+ * 0xFFFFFFFF always passes the gate), so it becomes the shown frame immediately, masking the old arrow and
+ * holding the nav layout (with the text, no arrow); (2) delete the slot, so a stale keyed arrow is dropped
+ * rather than painting the old direction; (3) guide the new glyph. The neutral stays up through that slot
+ * surgery (so the delete can't flash an empty layout). Then we re-send the keyed arrow on a short heartbeat:
+ * the gate drops it until the glyph is ready, then shows it. Net on screen: old arrow -> brief neutral ->
+ * correct arrow, never the wrong direction. A straight/arrive maneuver has no turn glyph, so we simply keep the
+ * neutral refreshed, which holds the nav layout the whole way.
  *
  * The HUD turn DIRECTION is the ManeuverIcon field routeDir (word 72): a 22.5 deg/step angle clockwise from
  * straight, snapped to the nearest glyph - 0 straight, 2 slight right, 4 right, 6 sharp right, 10 sharp left,
@@ -416,9 +418,9 @@ static DWORD hud_thread(void *unused)
       DWORD sym, rdir, cdir, cdsp;
       map_dir(sign, &sym, &rdir, &cdir, &cdsp);
       LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s", sign, sym, rdir, u.distance, u.turn);
-      hud_delete_route();                               /* drop the stale glyph so a keyed arrow can't paint the old direction */
+      hud_neutral(u.distance, u.turn);                  /* FIRST: the arrow-less nav layout (slot-independent, always passes) becomes the shown frame, masking the old arrow - so the delete below cannot flash an empty layout before it lands */
+      hud_delete_route();                               /* now drop the stale glyph so a keyed arrow can't paint the old direction */
       hud_guide(sym, rdir, cdir, cdsp);                 /* start rasterizing the new glyph into the same slot */
-      hud_neutral(u.distance, u.turn);                  /* hold the nav layout (text, no arrow) while it renders; masks the old arrow now */
       guide_at = frame_at = now;
       armed = 0;
       turning = (rdir != 0);                            /* straight/merge/arrive have no turn glyph: stay on neutral */
