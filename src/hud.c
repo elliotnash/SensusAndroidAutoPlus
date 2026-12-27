@@ -12,7 +12,9 @@
  *     render thread drains it on a <=500 ms poll and rasterizes the glyph into its read-table.
  *   - an "arrow" (funcID 0x000E0004, TbTArea): item list that references that key (type 0x2X items) plus plain
  *     text items (distance, road name). The display gate drops any arrow whose keyed glyph is not rasterized
- *     yet, so we wait ~1 s between the guide and the arrow.
+ *     yet, so we wait ~1 s between the guide and the arrow, and send the arrow twice ~500 ms apart - the first
+ *     send can still catch the slot mid-rasterize (painting the previous glyph); the second always lands after
+ *     another poll and corrects it.
  * The HUD turn DIRECTION is the ManeuverIcon field routeDir (word 72): a 22.5 deg/step angle clockwise from
  * straight, snapped to the nearest glyph - 0 straight, 2 slight right, 4 right, 6 sharp right, 10 sharp left,
  * 12 left, 14 slight left (180 deg / U-turn has no glyph). The maneuver CLASS is symbolType (word 70): 1 a
@@ -378,7 +380,9 @@ static DWORD hud_thread(void *unused)
       map_dir(sign, &sym, &rdir, &cdir, &cdsp);
       LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s", sign, sym, rdir, u.distance, u.turn);
       hud_guide(sym, rdir, cdir, cdsp);
-      Sleep(1000);                                      /* the render thread rasterizes on a <=500 ms poll */
+      Sleep(active ? 1000u : 1200u);                    /* let the render thread rasterize (<=500 ms poll); a touch longer the first, cold time */
+      hud_arrow(u.distance, u.turn);                    /* two sends ~500 ms apart: the first can still race the rasterize and paint the */
+      Sleep(500);                                       /* previous glyph, the second lands after another poll and corrects it (proven on the car) */
       hud_arrow(u.distance, u.turn);
       arrow_at = GetTickCount();
       active = 1; last_sign = sign;
