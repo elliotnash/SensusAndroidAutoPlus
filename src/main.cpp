@@ -71,6 +71,7 @@ extern "C" int ihu_main(void)
   plane_repair();
   car_start();
   dim_start();
+  hud_start();
   sound_start();
   mic_start();
   wheel_start();

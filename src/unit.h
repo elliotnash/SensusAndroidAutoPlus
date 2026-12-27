@@ -59,6 +59,7 @@ typedef struct {
   int card_transparency;                               /* of the card with the next turn on the live map (strip.c), in percent: 0 hides the map behind it, 100 leaves only what is written */
   int live_dpi;                                        /* how large things are on the live map; 140 is what was seen in a car */
   int map_theme;                                       /* what the phone is asked to draw the driver display's map in. 0: day and night as the car, 1: light, 2: dark. A Pixel 10 does it; not seen in a car */
+  int hud;                                             /* 1: the next turn as an arrow on the windshield head-up display, while the phone guides (hud.c). Needs a car with a HUD */
 } settings;
 extern settings g_set;
 void settings_load(void);
@@ -186,6 +187,9 @@ void dim_start(void);
 void dim_cover(const u8 *p, u32 n);                    /* the song's picture, a file; n 0: none */
 void dim_cover_file(char *to, u32 cap);                /* where it is now, "": there is none */
 void dim_again(void);                                  /* tell the car once more */
+
+/* ---- hud.c: the turn arrow on the windshield head-up display ---- */
+void hud_start(void);
 
 /* ---- map.c: the small map for it ---- */
 #define MAP_VIEW AA_MAP_H                              /* the square in the middle of what the phone draws */

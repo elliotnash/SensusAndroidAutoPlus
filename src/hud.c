@@ -1,0 +1,387 @@
+/* hud.c - the turn arrow on the windshield Head-Up Display, while the phone guides.
+ *
+ * The driver display (src/dim.c) gets the next turn through the media now-playing channel; that channel does
+ * not reach the HUD. The HUD renders nav guidance (TBT), which the car's DIMManager.exe draws from built-in
+ * glyph atlases. There is no clean app API for it (QtVictoriaIF has no HUD setter), so we speak DIMManager's
+ * own language: its FunctionDB server, a synchronous RPC over a named shared-memory queue (slot 14) plus named
+ * kernel events, the same mechanism the car's HMIManager uses.
+ *
+ * Two messages make one arrow, both found by reverse-engineering DIMManager:
+ *   - a "guide"  (funcID 0x000E000D, DimTbTCreatePicture): a TbTPic_ManeuverIcon + four sibling objects. It
+ *     tells DimManager which built-in glyph to rasterize and under which key (routeSeqNo, crossNo). DimManager's
+ *     render thread drains it on a <=500 ms poll and rasterizes the glyph into its read-table.
+ *   - an "arrow" (funcID 0x000E0004, TbTArea): item list that references that key (type 0x2X items) plus plain
+ *     text items (distance, road name). The display gate drops any arrow whose keyed glyph is not rasterized
+ *     yet, so we wait ~1 s between the guide and the arrow.
+ * The HUD turn DIRECTION is the ManeuverIcon field routeDir (word 72): a 22.5 deg/step angle clockwise from
+ * straight, snapped to the nearest glyph - 0 straight, 2 slight right, 4 right, 6 sharp right, 10 sharp left,
+ * 12 left, 14 slight left (180 deg / U-turn has no glyph). The maneuver CLASS is symbolType (word 70): 1 a
+ * normal turn, 0x10 a roundabout. crossInfoDspDir (word 76) steers the cluster's own arrow on units that show
+ * the TBT area on the driver display (this car shows a map there instead, so it is cosmetic here).
+ *
+ * The transport is the proven one (RE'd on the car): take the queue mutex, write only when the queue is idle
+ * (syncWord 0), lay the message down, raise the server's wake event, then run the 1->2->4->0 flip handshake
+ * and self-heal if the server never answers - so a bad moment can only cost one dropped frame, never a hung
+ * DimManager. We own one fixed read-table slot and update it in place as the maneuver changes.
+ *
+ * Off by the "head_up_display" setting. The car must have a HUD (this does nothing visible otherwise) and the
+ * phone must be guiding. */
+#include "unit.h"
+
+/* ---- the DimManager FunctionDB server: queue slot 14 ---- */
+static const wchar_t QUEUE_NAME[]    = L"UI_FUNCDB_QUEUE_FUNCTION_14";
+static const wchar_t SYNC_NAME[]     = L"UI_FUNCDB_QUEUE_SYNC_FUNCTION_14";   /* a named mutex that serializes writers */
+static const wchar_t FUNCWAIT_NAME[] = L"UI_FUNCDB_SERVER_FUNCWAIT_14";       /* the intra-call flip rendezvous */
+static const wchar_t WAKE_NAME[]     = L"EVHANDLER_EVNAME_DIMMANAGER.EXE";    /* wakes DimManager's event loop */
+
+#define OFF_WRITE  0x08u                               /* queue header: bytes written */
+#define OFF_READ   0x0Cu                               /* read offset */
+#define OFF_SYNC   0x10u                               /* syncWord: 0 idle, 1 fresh, 2 reading, 4 dispatched */
+#define OFF_DATA   0x14u                               /* the message words begin here; DATA[0] = funcID */
+#define QMAP_BYTES 0x10410u                            /* the whole mapped object */
+#define QCAP_BYTES 0x10400u                            /* the usable capacity */
+#define ALREADY_EXISTS 183u                            /* ERROR_ALREADY_EXISTS: the object was the server's, as it must be */
+
+/* the (routeSeqNo, crossNo) slot in DimManager's read-table that AA+ owns and updates in place */
+#define HUD_ROUTE 0x0000B3BBu
+#define HUD_CROSS 0x00000001u
+
+/* ManeuverIcon word offsets into a guide (DimTbTCreatePicture) message - verified against the capture below */
+#define W_CROSSNO   67u
+#define W_ROUTESEQ  68u
+#define W_SYMTYPE   70u
+#define W_CONNDIR   71u
+#define W_ROUTEDIR  72u
+#define W_CROSSDSP  76u
+
+/* ---- a real captured guide (funcID 0x000E000D), routeSeqNo 0xB3BB crossNo 1, a right turn (symbolType 1,
+ * routeDir 4). We keep the whole composite (ManeuverIcon + ThreeImagesArea + RoadNumberIcon + ExitNumberIcon
+ * + LaneInfo) by value and override only the direction/key scalars; the rest is a working, accepted frame.
+ * The presence-marker words (0x1E37....) are a foreign heap address the receiver treats as present/absent,
+ * never dereferences, so replaying them is safe. */
+static const DWORD GUIDE[] = {
+  0x000E000D,0x1E37DD30,0x00000003,0x00000001,0x00000007,0x0000000A,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000001,0x00000001,0x00000001,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000001,0x0000B3BB,0xFFFFFFFF,0x00000001,0x00001011,
+  0x00000004,0x00000001,0x00000000,0x00000000,0x00000002,0x00000013,0x00000001,0xFFFFFFFF,
+  0x00000000,0x00000000,0x0000000F,0x00000013,0x1E37DF70,0x00000002,0x00000006,0x0000000C,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000001,0x00000001,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x1E37E030,0x00000005,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000001,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x7FFFFFFF,
+  0x000000FF,0x000000FF,0x000000FF,0x000000FF,0x000000FF,0x000000FF,0x000000FF,0x000000FF,
+  0x000000FF,0x00000000,0x00007FFF,0x00007FFF,0xFFFFFFFF,0x7FFFFFFF,0x000000FF,0x000000FF,
+  0x000000FF,0x000000FF,0x000000FF,0x000000FF,0x7FFFFFFF,0x000000FF,0x000000FF,0x000000FF,
+  0x000000FF,0x000000FF,0x000000FF,0x00000000,0x00000000,0x1E37E1A0,0x00000005,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000001,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x1E37E2A0,0x00000120,0x00000055,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000001,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000003,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000040,0x00000004,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000004,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000001,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,
+};
+#define GUIDE_WORDS (DWORD)(sizeof GUIDE / sizeof GUIDE[0])
+
+/* ---- the known-good "Calculating..." TbTArea (funcID 0x000E0004, crossNo 0xFFFFFFFF = show unconditionally).
+ * Used to clear our arrow when guidance stops: it blanks the glyph and leaves the HUD in the nav layout. A
+ * cleaner "leave the nav layout" needs a deactivation code that is only knowable from a live capture. */
+static const DWORD CLEAR[] = {
+  0x000E0004,0x16A416F0,0x00000001,0x00000001,0x0000000A,0x16A45A00,0x00000001,0x00000002,
+  0x00000003,0x00000004,0x00000005,0x00000006,0x00000007,0x00000008,0x00000009,0x0000000A,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000001,0x00000001,
+  0x00000001,0x00000000,0x00000000,0x00000000,0x00000000,0x00000001,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000001,0x00000001,0x00000001,0x00000001,0x00000001,0x00000001,0x00000001,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000001,0x00000001,
+  0x00000001,0x00000001,0x00000001,0x00000001,0x00000001,0x00000001,0x00000001,0x00000001,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x0000000C,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x0000000C,
+  0x00610043,0x0063006C,0x006C0075,0x00740061,0x006E0069,0x20260067,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,
+  0x00000000,0x00000000,0x00000000,0x00000000,0xFFFFFFFF,0xFFFFFFFF,0x00000000,0xFFFFFFFF,
+  0x00000000,
+};
+#define CLEAR_WORDS (DWORD)(sizeof CLEAR / sizeof CLEAR[0])
+
+/* ---- the arrow (TbTArea) item template, exactly as the factory sends it: three text items (Next:, distance,
+ * road), five keyed glyph items (type 0x2X, no text), and one combined text item. We keep the layout and fill
+ * in our own text. value[i] is the character count of names[i]; it is computed when the frame is built. */
+#define ITEMS 10
+static const DWORD IT_ID[16]   = { 1,2,3,4,5,6,7,8,9,10, 0,0,0,0,0,0 };
+static const DWORD IT_TYPE[16] = { 1,1,1,0x21,0x26,0x27,0,1,0x2A,0x2C, 0,0,0,0,0,0 };
+static const DWORD IT_ALIGN[16]= { 0,0,0,1,1,1,1,1,1,1, 0,0,0,0,0,0 };
+static const DWORD IT_TRUN[16] = { 1,1,1,1,1,1,1,1,1,1, 0,0,0,0,0,0 };
+#define NAME_NEXT 0                                    /* "Next:" label */
+#define NAME_DIST 1                                    /* distance, e.g. "350 m" */
+#define NAME_ROAD 2                                    /* next road / instruction */
+#define NAME_BOTH 7                                    /* "<distance> <road>" together */
+
+/* ---- the queue, opened once and kept ---- */
+static volatile BYTE *q_base;
+static HANDLE q_map, q_mtx, q_funcwait, q_wake;
+static int q_ready;
+
+#define LD(off)    (*(volatile DWORD *)(q_base + (off)))
+#define ST(off, v) (*(volatile DWORD *)(q_base + (off)) = (DWORD)(v))
+
+static int hud_open(void)
+{
+  DWORD err;
+  if (q_ready) return 1;
+  q_map = CreateFileMappingW(INVALID_HANDLE_VALUE, 0, PAGE_READWRITE, 0, QMAP_BYTES, QUEUE_NAME);
+  err = GetLastError();
+  if (!q_map) return 0;
+  if (err != ALREADY_EXISTS) { CloseHandle(q_map); q_map = 0; return 0; }   /* it must be the server's */
+  q_base = (volatile BYTE *)MapViewOfFile(q_map, FILE_MAP_ALL_ACCESS, 0, 0, QMAP_BYTES);
+  if (!q_base) { CloseHandle(q_map); q_map = 0; return 0; }
+  q_mtx = CreateMutexW(0, 0, SYNC_NAME);
+  q_funcwait = CreateEventW(0, 0, 0, FUNCWAIT_NAME);
+  q_wake = CreateEventW(0, 0, 0, WAKE_NAME);
+  if (!q_mtx || !q_funcwait || !q_wake || GetLastError() != ALREADY_EXISTS) {   /* the wake event must pre-exist */
+    if (q_mtx) { CloseHandle(q_mtx); q_mtx = 0; }
+    if (q_funcwait) { CloseHandle(q_funcwait); q_funcwait = 0; }
+    if (q_wake) { CloseHandle(q_wake); q_wake = 0; }
+    UnmapViewOfFile((void *)q_base); q_base = 0;
+    CloseHandle(q_map); q_map = 0;
+    return 0;
+  }
+  q_ready = 1;
+  LOG("[hud] attached to DimManager's turn-by-turn channel");
+  return 1;
+}
+
+/* one message: write it down and run the flip handshake. 1: the server dispatched it. Mutex-guarded, writes
+ * only into an idle queue, and always restores the queue to idle so a miss costs at most one dropped frame. */
+static int hud_inject(const DWORD *words, DWORD nwords)
+{
+  DWORD i, bytes = nwords * 4, sw;
+  int released = 0, first2 = -1;
+
+  if (nwords == 0 || bytes > QCAP_BYTES) return 0;
+  if (WaitForSingleObject(q_mtx, 2000) != 0) { LOGE("[hud] the queue mutex is held; nothing written"); return 0; }
+  sw = LD(OFF_SYNC);
+  if (sw != 0) { ReleaseMutex(q_mtx); LOGD("[hud] a call is already pending (sync %u); skipped", sw); return 0; }
+
+  for (i = 0; i < nwords; i++) ST(OFF_DATA + i * 4, words[i]);
+  ST(OFF_WRITE, bytes);
+  ST(OFF_READ, 0);
+  ST(OFF_SYNC, 1);
+  SetEvent(q_wake);
+  ReleaseMutex(q_mtx);
+
+  for (i = 0; i < 1000u; i++) {                        /* up to ~5 s */
+    sw = LD(OFF_SYNC);
+    if (sw == 0) return 1;                             /* consumed */
+    if (sw == 4 && !released) {                        /* dispatched; let the server out of its flip wait */
+      if (WaitForSingleObject(q_mtx, 2000) == 0) { if (LD(OFF_SYNC) == 4) ST(OFF_SYNC, 0); ReleaseMutex(q_mtx); }
+      SetEvent(q_funcwait);
+      released = 1;
+    } else if (sw == 2) {
+      if (first2 < 0) first2 = (int)i;
+      else if ((int)i - first2 > 200 && !released) {   /* stuck reading ~1 s: force the release */
+        if (WaitForSingleObject(q_mtx, 2000) == 0) { if (LD(OFF_SYNC) != 0) ST(OFF_SYNC, 0); ReleaseMutex(q_mtx); }
+        SetEvent(q_funcwait);
+        released = 1;
+      }
+    } else if (sw == 1 && i >= 200u) {                 /* the wake never reached the server */
+      if (WaitForSingleObject(q_mtx, 2000) == 0) { if (LD(OFF_SYNC) == 1) ST(OFF_SYNC, 0); ReleaseMutex(q_mtx); }
+      LOGE("[hud] DimManager did not wake; restored the queue");
+      return 0;
+    }
+    Sleep(5);
+  }
+  if (WaitForSingleObject(q_mtx, 2000) == 0) { if (LD(OFF_SYNC) != 0) ST(OFF_SYNC, 0); ReleaseMutex(q_mtx); }
+  return released;
+}
+
+/* ---- text: AA gives UTF-8; the TbTArea names are UTF-16LE, length-prefixed, padded to a word ---- */
+static int utf8_to_u16(u16 *out, int cap, const char *s)
+{
+  int n = 0;
+  while (*s && n < cap - 1) {
+    unsigned c = (unsigned char)*s++;
+    if (c < 0x80) {
+      /* ascii */
+    } else if ((c & 0xE0) == 0xC0) {
+      unsigned c2 = (unsigned char)*s;
+      if ((c2 & 0xC0) == 0x80) { s++; c = ((c & 0x1F) << 6) | (c2 & 0x3F); } else c = '?';
+    } else if ((c & 0xF0) == 0xE0) {
+      unsigned c2 = (unsigned char)s[0], c3 = (unsigned char)s[1];
+      if ((c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) { s += 2; c = ((c & 0x0F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F); } else c = '?';
+    } else if ((c & 0xF8) == 0xF0) {                   /* beyond the basic plane: one replacement glyph */
+      unsigned c2 = (unsigned char)s[0], c3 = (unsigned char)s[1], c4 = (unsigned char)s[2];
+      if ((c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 && (c4 & 0xC0) == 0x80) s += 3;
+      c = 0xFFFD;
+    } else c = '?';
+    out[n++] = (u16)c;
+  }
+  out[n] = 0;
+  return n;
+}
+
+/* append one name as [u32 charCount][UTF-16LE][pad to a word] */
+static void put_name(DWORD *b, int *w, const u16 *s, int n)
+{
+  int i;
+  DWORD cur = 0;
+  b[(*w)++] = (DWORD)n;
+  for (i = 0; i < n; i++) { if (i & 1) b[(*w)++] = cur | ((DWORD)s[i] << 16); else cur = s[i]; }
+  if (n & 1) b[(*w)++] = cur;
+}
+
+/* ---- inject one guide: pick the glyph (class + direction) under our fixed key ---- */
+static int hud_guide(DWORD symbolType, DWORD routeDir, DWORD connectDir, DWORD crossDsp)
+{
+  static DWORD g[GUIDE_WORDS];
+  memcpy(g, GUIDE, sizeof g);
+  g[W_CROSSNO]  = HUD_CROSS;
+  g[W_ROUTESEQ] = HUD_ROUTE;
+  g[W_SYMTYPE]  = symbolType;
+  g[W_CONNDIR]  = connectDir;
+  g[W_ROUTEDIR] = routeDir;
+  g[W_CROSSDSP] = crossDsp;
+  return hud_inject(g, GUIDE_WORDS);
+}
+
+/* ---- inject one arrow: the keyed glyph items plus the live text ---- */
+static int hud_arrow(const char *dist, const char *road)
+{
+  static DWORD a[6 + 6 * 16 + 16 * 128 + 5];           /* header + six 16-arrays + sixteen names + trailer */
+  static u16 names16[16][180];
+  static char both[240];
+  int len[16], i, w = 0;
+
+  memset(len, 0, sizeof len);
+  len[NAME_NEXT] = utf8_to_u16(names16[NAME_NEXT], 180, "Next:");
+  len[NAME_DIST] = utf8_to_u16(names16[NAME_DIST], 180, dist);
+  len[NAME_ROAD] = utf8_to_u16(names16[NAME_ROAD], 180, road);
+  fmt(both, sizeof both, "%s%s%s", dist, (dist[0] && road[0]) ? " " : "", road);
+  len[NAME_BOTH] = utf8_to_u16(names16[NAME_BOTH], 180, both);
+
+  a[w++] = 0x000E0004;                                 /* funcID = TbTArea */
+  a[w++] = 1;                                           /* Header presence marker (opaque, non-zero) */
+  a[w++] = 1;                                           /* tbtTypeActivationIdentifier: show */
+  a[w++] = 1;                                           /* tbtTypeDeActivationIdentifier */
+  a[w++] = ITEMS;                                       /* numberOfItems */
+  a[w++] = 1;                                           /* Item presence marker */
+  for (i = 0; i < 16; i++) a[w++] = IT_ID[i];
+  for (i = 0; i < 16; i++) a[w++] = IT_TYPE[i];
+  for (i = 0; i < 16; i++) a[w++] = IT_ALIGN[i];
+  for (i = 0; i < 16; i++) a[w++] = IT_TRUN[i];
+  for (i = 0; i < 16; i++) a[w++] = 0;                  /* select */
+  for (i = 0; i < 16; i++) a[w++] = (DWORD)len[i];      /* value = each name's character count */
+  for (i = 0; i < 16; i++) put_name(a, &w, names16[i], len[i]);
+  a[w++] = HUD_ROUTE;                                  /* trailer: routeSeqNo */
+  a[w++] = HUD_CROSS;                                  /* tbtInfoCrossNo */
+  a[w++] = 0xFFFFFFFF;                                 /* notGuideTbtInfoNo */
+  a[w++] = 0;                                           /* ambRoadNum */
+  a[w++] = 1;                                           /* isApproachingTbT */
+  return hud_inject(a, (DWORD)w);
+}
+
+static int hud_clear(void) { return hud_inject(CLEAR, CLEAR_WORDS); }
+
+/* ---- an Android Auto maneuver -> the glyph fields. routeDir drives the HUD arrow; crossInfoDspDir drives the
+ * cluster arrow on units that show the TBT area on the driver display. No HUD glyph exists for a U-turn, so it
+ * takes the nearest sharp turn. ---- */
+static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
+{
+  *sym = 1;                                             /* normal-turn class */
+  *cdir = 0;                                            /* a plain arrow, no drawn cross-roads */
+  switch (sign) {
+    case AA_SIGN_STRAIGHT:    *rdir = 0;  *cdsp = 0; break;
+    case AA_SIGN_SLIGHT_RIGHT:*rdir = 2;  *cdsp = 1; break;
+    case AA_SIGN_RIGHT:       *rdir = 4;  *cdsp = 2; break;
+    case AA_SIGN_SHARP_RIGHT: *rdir = 6;  *cdsp = 3; break;
+    case AA_SIGN_U_RIGHT:     *rdir = 6;  *cdsp = 3; break;   /* no U glyph: nearest sharp right */
+    case AA_SIGN_SHARP_LEFT:  *rdir = 10; *cdsp = 5; break;
+    case AA_SIGN_U_LEFT:      *rdir = 10; *cdsp = 5; break;   /* no U glyph: nearest sharp left */
+    case AA_SIGN_LEFT:        *rdir = 12; *cdsp = 6; break;
+    case AA_SIGN_SLIGHT_LEFT: *rdir = 14; *cdsp = 7; break;
+    case AA_SIGN_FORK_RIGHT:  *rdir = 2;  *cdsp = 1; break;   /* keep right */
+    case AA_SIGN_FORK_LEFT:   *rdir = 14; *cdsp = 7; break;   /* keep left */
+    case AA_SIGN_MERGE:       *rdir = 0;  *cdsp = 0; break;
+    case AA_SIGN_ROUND_RIGHT: *sym = 0x10; *rdir = 4;  *cdsp = 2; break;   /* roundabout class */
+    case AA_SIGN_ROUND_LEFT:  *sym = 0x10; *rdir = 12; *cdsp = 6; break;
+    case AA_SIGN_THERE:       *rdir = 0;  *cdsp = 0; break;   /* arriving */
+    case AA_SIGN_FERRY:
+    default:                  *rdir = 0;  *cdsp = 0; break;
+  }
+}
+
+/* ---- the thread ---- */
+static DWORD hud_thread(void *unused)
+{
+  static ui_state u;
+  static char last_dist[64], last_road[176];
+  int active = 0, last_sign = -1;
+  DWORD arrow_at = 0;
+  (void)unused;
+
+  for (;; Sleep(300)) {
+    if (!g_set.hud) { if (active && q_ready) hud_clear(); active = 0; last_sign = -1; continue; }
+    if (!hud_open()) continue;                          /* the HMI is not up yet; try again */
+
+    session_ui(&u);
+    int sign = (u.sign > 0 && u.sign < AA_SIGNS) ? u.sign : 0;
+    int want = u.stage == AA_RUNNING && u.guiding && sign;
+
+    if (!want) {
+      if (active) { hud_clear(); active = 0; last_sign = -1; last_dist[0] = last_road[0] = 0;
+                    LOG("[hud] guidance ended: the arrow is cleared"); }
+      continue;
+    }
+
+    int text_changed = !str_eq(u.distance, last_dist) || !str_eq(u.turn, last_road);
+    if (!active || sign != last_sign) {                 /* a new maneuver: set the glyph, let it rasterize, draw */
+      DWORD sym, rdir, cdir, cdsp;
+      map_dir(sign, &sym, &rdir, &cdir, &cdsp);
+      LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s", sign, sym, rdir, u.distance, u.turn);
+      hud_guide(sym, rdir, cdir, cdsp);
+      Sleep(1000);                                      /* the render thread rasterizes on a <=500 ms poll */
+      hud_arrow(u.distance, u.turn);
+      arrow_at = GetTickCount();
+      active = 1; last_sign = sign;
+      fmt(last_dist, sizeof last_dist, "%s", u.distance);
+      fmt(last_road, sizeof last_road, "%s", u.turn);
+    } else if (text_changed && GetTickCount() - arrow_at >= 500u) {   /* same turn, nearer: just the text */
+      hud_arrow(u.distance, u.turn);
+      arrow_at = GetTickCount();
+      fmt(last_dist, sizeof last_dist, "%s", u.distance);
+      fmt(last_road, sizeof last_road, "%s", u.turn);
+    }
+  }
+  return 0;
+}
+
+void hud_start(void) { thread_start("head-up display", hud_thread, 0, 0, 252); }
