@@ -29,9 +29,11 @@
  * or the neutral if we were on a straight), so nav holds through the whole render window; (3) after a
  * conservative wait (the async render poll is <=500 ms; we give it much more, HUD_SWITCH_MS, because it promotes
  * slower under the app's load than on the idle bench) switch to the keyed arrow on S+1, which by now passes the
- * gate; (4) only THEN delete <= S, reaping the old slot the shown frame no longer needs. S := S+1 for next time;
- * the key only ever rises, so a guide always rasterizes a fresh glyph (re-using a key would silently keep the
- * old picture). A straight/arrive maneuver has no turn glyph, so it just shows the neutral (crossNo 0xFFFFFFFF
+ * gate; (4) a beat LATER - never on the switch tick, because we cannot tell whether the gate showed or dropped
+ * the switch frame, and reaping a slot the shown frame still depends on is itself the flash - delete <= S,
+ * reaping the old slot. S := S+1 for next time; the key only ever rises, so a guide always rasterizes a fresh
+ * glyph (re-using a key would silently keep the old picture). A straight/arrive maneuver has no turn glyph, so
+ * it just shows the neutral (crossNo 0xFFFFFFFF
  * passes the gate unconditionally, no slot dependency) - it can replace the arrow at once and never drops.
  *
  * Like the car's own navigation, the HUD arrow lights only as the turn APPROACHES, while the driver display keeps
@@ -420,10 +422,12 @@ static int hud_deactivate(void)
   return hud_inject(d, CLEAR_WORDS);
 }
 
-/* reap read-table slots (DimTbTDeleteRoutePicture): clears every slot with routeSeqNo <= seq. Called only AFTER
- * a cross-fade has moved the shown frame onto the new, higher key, to reap the old key the frame no longer needs
- * (and any abandoned ones below it) - never before, so a keyed frame on screen is never left pointing at a slot
- * we just deleted. The threshold spares the new key, which is strictly greater than every key we delete. */
+/* reap read-table slots (DimTbTDeleteRoutePicture): clears every slot with routeSeqNo <= seq. Called a beat after
+ * a cross-fade switched the shown frame onto the new, higher key (HUD_REAP_MS, never on the switch tick) - we are
+ * blind to whether the gate showed or dropped the switch frame, so we let the new arrow re-assert and come up
+ * first, then reap the old key it no longer needs. The threshold spares the new key (strictly greater than every
+ * key we delete). Precondition: factory nav is off (which the HUD already requires) - then AA+ is the only guider
+ * and the only slots this can ever reap are our own (no single-key delete exists; the <= threshold is all we have). */
 static int hud_delete_route(DWORD seq)
 {
   DWORD d[2];
@@ -460,12 +464,21 @@ static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
   }
 }
 
-/* how the thread paces a maneuver cross-fade: hold the frame already on screen for this long after guiding the
- * new glyph into the fresh key, THEN switch to it. The async render poll is <=500 ms, but under the app's load
- * the glyph promotes slower than on the idle bench, so we wait well past it; the bench proved ~1.2 s too short
- * and ~2.8 s clean, so we take the proven value (tunable down once confirmed clean on-car). The heartbeat keeps
- * the current passing frame flowing (the cluster is sticky - a frame holds until replaced, no timeout). */
-#define HUD_SWITCH_MS  2800u
+/* how the thread paces a maneuver cross-fade. Two waits, both deliberately generous because we are blind to the
+ * render: hud_inject tells us a message was DISPATCHED, never whether the gate SHOWED or DROPPED it.
+ *  - HUD_SWITCH_MS: hold the frame already on screen this long after guiding the new glyph, then switch to it.
+ *    The async render poll is <=500 ms, but it promotes slower under the app's load than on the idle bench, so
+ *    we wait well past it (the bench proved ~1.2 s too short; we take a wide margin, tunable down once a drive
+ *    confirms it is flash-free). If it is still too short the switch frame is simply gate-dropped and the old
+ *    arrow holds (sticky); the per-tick re-assert keeps retrying until the glyph renders, so it appears a little
+ *    late, never a flash.
+ *  - HUD_REAP_MS: reap the OLD key only this long AFTER the switch, never on the switch tick. We cannot see that
+ *    the switch frame actually took, so deleting the old slot on the same tick could orphan a still-shown old
+ *    arrow (the gate drops a frame whose slot vanished) - the very flash we are killing. Waiting a beat, while
+ *    re-asserting the new arrow every tick so a late-rendering glyph promotes, guarantees the new frame is up
+ *    before its predecessor's slot is reaped. The rule: never run a delete on a tick that changed the shown frame. */
+#define HUD_SWITCH_MS  3500u
+#define HUD_REAP_MS    1000u
 #define HUD_REFRESH_MS  700u
 /* guidance can drop for a moment mid-route - a reroute, a tap on the phone's map, a transient non-guiding state
  * the phone sends (AA 0x8003 state 2). Deactivating on the first such tick blinks the HUD out of the nav layout,
@@ -490,13 +503,13 @@ static int hud_near_m(int speed_kmh)
 static DWORD hud_thread(void *unused)
 {
   static ui_state u;
-  int active = 0, last_sign = -1, pending = 0, end_pending = 0;
+  int active = 0, last_sign = -1, pending = 0, reap_armed = 0, end_pending = 0;
   DWORD seq_hwm = HUD_ROUTE, pend_seq = HUD_ROUTE;      /* seq_hwm: the highest key ever allocated; only ever rises, so every guide rasterizes a fresh glyph. pend_seq: the key the cross-fade is rendering into */
-  DWORD guide_at = 0, frame_at = 0, end_at = 0;
+  DWORD guide_at = 0, frame_at = 0, switch_at = 0, reap_arg = 0, end_at = 0;
   (void)unused;
 
   for (;; Sleep(300)) {
-    if (!g_set.hud) { if (active && q_ready) hud_deactivate(); active = 0; last_sign = -1; pending = 0; end_pending = 0; continue; }
+    if (!g_set.hud) { if (active && q_ready) hud_deactivate(); active = 0; last_sign = -1; pending = 0; reap_armed = 0; end_pending = 0; continue; }
     if (!hud_open()) continue;                          /* the HMI is not up yet; try again */
 
     session_ui(&u);
@@ -507,7 +520,7 @@ static DWORD hud_thread(void *unused)
       if (active) {                                     /* don't tear the layout down on a momentary drop: wait out HUD_END_GRACE first */
         if (!end_pending) { end_pending = 1; end_at = GetTickCount(); }
         else if (GetTickCount() - end_at >= HUD_END_GRACE) {
-          hud_deactivate(); active = 0; last_sign = -1; pending = 0; end_pending = 0; cm_dist[0] = cm_road[0] = 0;
+          hud_deactivate(); active = 0; last_sign = -1; pending = 0; reap_armed = 0; end_pending = 0; cm_dist[0] = cm_road[0] = 0;
           LOG("[hud] guidance ended: the nav layout is deactivated");
         }
       }
@@ -519,6 +532,12 @@ static DWORD hud_thread(void *unused)
     int speed = car_speed_kmh();
     int near = u.distance_m >= 0 && u.distance_m <= hud_near_m(speed);   /* within arrow range for this speed */
     DWORD now = GetTickCount();
+
+    if (reap_armed && now - switch_at >= HUD_REAP_MS) {  /* deferred reap: the switched-to arrow has had a beat (and per-tick re-asserts) to come up, so its predecessor's slot is safe to drop now - never on the switch tick itself */
+      int rvd = hud_delete_route(reap_arg);
+      LOG("[hud] reap <=%u rv=%d tick=%u", reap_arg, rvd, now);
+      reap_armed = 0;
+    }
 
     if (!active || sign != last_sign) {                 /* a new maneuver: start a cross-fade (turn) or drop to the neutral (straight/arrive) - without ever tearing down the frame on screen */
       DWORD sym, rdir, cdir, cdsp;
@@ -539,20 +558,17 @@ static DWORD hud_thread(void *unused)
         rv = hud_guide(sym, rdir, cdir, cdsp, pend_seq);
         LOG("[hud] guide seq=%u rv=%d tick=%u (holding the shown frame %+d ms)", pend_seq, rv, now, (int)HUD_SWITCH_MS);
         pending = 1; guide_at = frame_at = now;         /* the shown frame (old arrow, or the just-entered neutral) is untouched; the heartbeat below re-asserts it */
-      } else {                                          /* straight/arrive: the neutral passes unconditionally, so it can replace the arrow at once; then reap the keyed slots it no longer needs */
-        int rvd;
+      } else {                                          /* straight/arrive: the neutral passes unconditionally, so it replaces the arrow at once. No delete here - we never reap on a tick we change the shown frame; the stale arrow slot has no bearing on the neutral, and the next turn's reap collects it */
         if (!just_entered) { int rv = hud_commit_neutral(u.distance, u.turn, near); LOG("[hud] straight: neutral rv=%d tick=%u", rv, now); }
-        rvd = hud_delete_route(seq_hwm);                /* safe: the shown neutral has no slot dependency, so deleting every keyed slot cannot drop it */
-        LOG("[hud] straight: delete<=%u rv=%d tick=%u", seq_hwm, rvd, now);
         pending = 0; frame_at = now;
       }
       last_sign = sign;
     }
-    else if (pending) {                                 /* the new glyph is rendering into pend_seq; hold the frame already on screen until it is safely up, then switch and reap the old key */
-      if (now - guide_at >= HUD_SWITCH_MS) {            /* THE SWITCH (wrap-safe elapsed): the new slot now passes the gate */
-        int rv  = hud_commit_arrow(pend_seq, u.distance, u.turn, near);
-        int rvd = hud_delete_route(pend_seq - 1);       /* reap the old shown key and any abandoned ones; pend_seq (strictly greater) is spared */
-        LOG("[hud] switch seq=%u rv=%d; delete<=%u rv=%d tick=%u (%s)", pend_seq, rv, pend_seq - 1, rvd, now, near ? "near/arrow" : "far/clear");
+    else if (pending) {                                 /* the new glyph is rendering into pend_seq; hold the frame already on screen until it is safely up, then switch (and ARM, not run, the reap of the old key) */
+      if (now - guide_at >= HUD_SWITCH_MS) {            /* THE SWITCH (wrap-safe elapsed): point the shown frame at the new slot. If it has not rendered yet the gate just drops this and the old arrow holds - the re-assert below retries until it takes */
+        int rv = hud_commit_arrow(pend_seq, u.distance, u.turn, near);
+        LOG("[hud] switch seq=%u rv=%d tick=%u (%s); reap <=%u armed +%ums", pend_seq, rv, now, near ? "near/arrow" : "far/clear", pend_seq - 1, HUD_REAP_MS);
+        reap_armed = 1; reap_arg = pend_seq - 1; switch_at = now;   /* reap the old key only after HUD_REAP_MS, never this tick (we can't see whether the switch frame took) */
         pending = 0; frame_at = now;
       } else if (now - frame_at >= HUD_REFRESH_MS) {
         hud_resend_committed();                          /* keep the old, already-rasterized frame flowing so nav never drops through the render window */
@@ -560,7 +576,9 @@ static DWORD hud_thread(void *unused)
       }
     }
     else if (cm_kind == 1) {                             /* a turn arrow is up on cm_seq (its glyph is rasterized): NEAR shows the arrow + text, FAR clears the windshield while the driver display keeps the turn */
-      if (near != cm_near) {                             /* crossed the distance line: flip arrow<->clear on the same (rendered) slot - safe, no re-key */
+      if (reap_armed) {                                  /* just switched: re-assert the new arrow EVERY tick (not just on the heartbeat) so a glyph that renders late still promotes before the deferred reap drops the old slot */
+        hud_commit_arrow(cm_seq, u.distance, u.turn, near); frame_at = now;
+      } else if (near != cm_near) {                      /* crossed the distance line: flip arrow<->clear on the same (rendered) slot - safe, no re-key */
         LOG("[hud] the turn is now %s (%d m, %d km/h)", near ? "near: the HUD shows the arrow" : "far: the HUD is clear, the driver display keeps the turn", u.distance_m, speed);
         hud_commit_arrow(cm_seq, u.distance, u.turn, near); frame_at = now;
       } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
