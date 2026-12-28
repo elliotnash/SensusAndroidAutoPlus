@@ -14,22 +14,18 @@
  *   - an "arrow" (funcID 0x000E0004, TbTArea): an item list that references that key (type 0x2X glyph items)
  *     plus plain text items (distance, road name). The cluster is a STICKY display: a frame that passes the
  *     display gate holds on screen until a newer one replaces it - there is no timeout. The gate passes a keyed
- *     arrow only once its glyph is rasterized; a trailer crossNo of 0xFFFFFFFF passes unconditionally (an
- *     arrow-less "neutral" frame). But the gate only decides SEND vs DROP - the cluster downstream renders a
- *     frame with NO glyph item as the PLAIN (non-nav) layout, so the neutral does NOT hold the nav split; only
- *     a frame carrying a rasterized keyed glyph keeps the cluster in the nav layout.
+ *     arrow only once its glyph is rasterized; a trailer crossNo of 0xFFFFFFFF passes unconditionally, which we
+ *     use for an arrow-less "neutral" frame that still holds the nav layout (speed and limit split to the sides).
  *
- * So the rule while guiding is: ALWAYS keep a frame with a rasterized keyed glyph on screen - never a bare
- * neutral - or the cluster drops to the plain layout (this was the per-turn flicker: a city route hits a
- * maneuver change at every turn, a rural one rarely). CreatePicture only rasterizes into an EMPTY slot, so
- * changing the glyph needs a fresh key. We DOUBLE-BUFFER with a rising routeSeqNo (crossNo stays 1): on a
- * maneuver change we guide the new glyph into a fresh slot while the OLD slot - still rasterized - keeps the nav
- * layout up (we show its keyed frame with the HUD pictograph blanked, so no stale direction shows); once the new
- * glyph is ready (~render poll) we point the arrow at the new slot, then DimTbTDeleteRoutePicture(<= old): its
- * ClearTblSeqNo reaps every slot up to the old one, leaving the new, higher one. The slot the arrow points at is
- * thus never empty, so the cluster never leaves the nav layout. A straight/continue/merge maneuver has its own
- * straight-ahead glyph (so it, too, carries a keyed glyph); only arrive/ferry have none, and there we hold the
- * previous slot's keyed frame with the pictograph blanked.
+ * Because one slot is reused for every maneuver, a plain re-guide serves the PREVIOUS glyph until the new one
+ * finishes rendering. So on a maneuver change we (1) show a neutral frame at once - slot-independent (crossNo
+ * 0xFFFFFFFF always passes the gate), so it becomes the shown frame immediately, masking the old arrow and
+ * holding the nav layout (with the text, no arrow); (2) delete the slot, so a stale keyed arrow is dropped
+ * rather than painting the old direction; (3) guide the new glyph. The neutral stays up through that slot
+ * surgery (so the delete can't flash an empty layout). Then we re-send the keyed arrow on a short heartbeat:
+ * the gate drops it until the glyph is ready, then shows it. Net on screen: old arrow -> brief neutral ->
+ * correct arrow, never the wrong direction. A straight/arrive maneuver has no turn glyph, so we simply keep the
+ * neutral refreshed, which holds the nav layout the whole way.
  *
  * Like the car's own navigation, the HUD arrow lights only as the turn APPROACHES, while the driver display keeps
  * the turn the whole time. The cluster splits one frame across both surfaces by the Item's ambRoadNum: with 0 the
@@ -47,10 +43,8 @@
  * The HUD turn DIRECTION is the ManeuverIcon field routeDir (word 72): a 22.5 deg/step angle clockwise from
  * straight, snapped to the nearest glyph - 0 straight, 2 slight right, 4 right, 6 sharp right, 10 sharp left,
  * 12 left, 14 slight left (180 deg / U-turn has no glyph). The maneuver CLASS is symbolType (word 70): 1 a
- * normal turn, 0x10 a roundabout - whose routeDir is the EXIT arrow, taken from AA's exit bearing (exit 1/2/3 ~
- * 90/180/270 deg, so heading change = 180 - angle), not a fixed exit. crossInfoDspDir (word 76) steers the
- * cluster's own arrow on units that show the TBT area on the driver display (this car shows a map there instead,
- * so it is cosmetic here).
+ * normal turn, 0x10 a roundabout. crossInfoDspDir (word 76) steers the cluster's own arrow on units that show
+ * the TBT area on the driver display (this car shows a map there instead, so it is cosmetic here).
  *
  * The transport is the proven one (RE'd on the car): take the queue mutex, write only when the queue is idle
  * (syncWord 0), lay the message down, raise the server's wake event, then run the 1->2->4->0 flip handshake
@@ -304,12 +298,12 @@ static void put_name(DWORD *b, int *w, const u16 *s, int n)
 }
 
 /* ---- inject one guide: pick the glyph (class + direction) under our fixed key ---- */
-static int hud_guide(DWORD routeSeq, DWORD symbolType, DWORD routeDir, DWORD connectDir, DWORD crossDsp)
+static int hud_guide(DWORD symbolType, DWORD routeDir, DWORD connectDir, DWORD crossDsp)
 {
   static DWORD g[GUIDE_WORDS];
   memcpy(g, GUIDE, sizeof g);
   g[W_CROSSNO]  = HUD_CROSS;
-  g[W_ROUTESEQ] = routeSeq;
+  g[W_ROUTESEQ] = HUD_ROUTE;
   g[W_SYMTYPE]  = symbolType;
   g[W_CONNDIR]  = connectDir;
   g[W_ROUTEDIR] = routeDir;
@@ -331,7 +325,7 @@ static int hud_guide(DWORD routeSeq, DWORD symbolType, DWORD routeDir, DWORD con
  * crossNo is the trailer key: HUD_CROSS keys the glyph to our slot (the gate shows it only once the glyph is
  * rasterized); 0xFFFFFFFF tells the gate to show the frame unconditionally, for the arrow-less neutral layout.
  * ambNo picks the HUD's turn sub-image: HUD_AMB_ARROW shows it, HUD_AMB_HIDE blanks it (the DIM banner stays). */
-static int hud_tbt(DWORD routeSeq, const char *dist, const char *road, const DWORD *it_type, DWORD crossNo, DWORD ambNo, int combined)
+static int hud_tbt(const char *dist, const char *road, const DWORD *it_type, DWORD crossNo, DWORD ambNo, int combined)
 {
   static DWORD a[6 + 6 * 16 + 16 * 128 + 5];           /* header + six 16-arrays + sixteen names + trailer */
   static u16 names16[16][180];
@@ -360,7 +354,7 @@ static int hud_tbt(DWORD routeSeq, const char *dist, const char *road, const DWO
   for (i = 0; i < 16; i++) a[w++] = 0;                  /* select */
   for (i = 0; i < 16; i++) a[w++] = (DWORD)len[i];      /* value = each name's character count */
   for (i = 0; i < 16; i++) put_name(a, &w, names16[i], len[i]);
-  a[w++] = routeSeq;                                  /* trailer: routeSeqNo - the slot this frame's keyed glyph lives in */
+  a[w++] = HUD_ROUTE;                                  /* trailer: routeSeqNo */
   a[w++] = crossNo;                                    /* tbtInfoCrossNo: HUD_CROSS keyed, 0xFFFFFFFF unconditional */
   a[w++] = 0xFFFFFFFF;                                 /* notGuideTbtInfoNo */
   a[w++] = ambNo;                                       /* ambRoadNum: HUD_AMB_ARROW shows the HUD pictograph, HUD_AMB_HIDE blanks it (DIM banner unaffected) */
@@ -370,14 +364,14 @@ static int hud_tbt(DWORD routeSeq, const char *dist, const char *road, const DWO
 
 /* NEAR: the turn on both surfaces - ambRoadNum shows the HUD pictograph, and the combined itemID-8 text is the
  * HUD's own text banner. */
-static int hud_arrow(DWORD routeSeq, const char *dist, const char *road)   { return hud_tbt(routeSeq, dist, road, IT_TYPE, HUD_CROSS, HUD_AMB_ARROW, 1); }
+static int hud_arrow(const char *dist, const char *road)   { return hud_tbt(dist, road, IT_TYPE, HUD_CROSS, HUD_AMB_ARROW, 1); }
 /* FAR: the windshield goes clear while the driver display keeps the turn. HUD_AMB_HIDE blanks the HUD pictograph;
  * leaving the itemID-8 combined name empty blanks the HUD text banner; the DIM banner (itemIDs 1/2/3 + the
  * ManeuverIcon) is untouched. Confirmed on-car as v0.14 var2. */
-static int hud_far(DWORD routeSeq, const char *dist, const char *road)     { return hud_tbt(routeSeq, dist, road, IT_TYPE, HUD_CROSS, HUD_AMB_HIDE, 0); }
+static int hud_far(const char *dist, const char *road)     { return hud_tbt(dist, road, IT_TYPE, HUD_CROSS, HUD_AMB_HIDE, 0); }
 /* the neutral nav layout: text, no glyph item, shown unconditionally - holds the layout, no arrow. combined=0
  * drops the HUD text banner too, to hold a clear windshield while far. */
-static int hud_neutral(const char *dist, const char *road, int combined) { return hud_tbt(HUD_ROUTE, dist, road, IT_TYPE_NEUTRAL, 0xFFFFFFFFu, HUD_AMB_ARROW, combined); }
+static int hud_neutral(const char *dist, const char *road, int combined) { return hud_tbt(dist, road, IT_TYPE_NEUTRAL, 0xFFFFFFFFu, HUD_AMB_ARROW, combined); }
 
 /* leave the nav layout at guidance end: the captured frame with Header actId->0 and numberOfItems->0, which
  * DimManager reads as a deactivate of the TBT screen (deactId stays 1 = the screen id; crossNo 0xFFFFFFFF in
@@ -391,28 +385,25 @@ static int hud_deactivate(void)
   return hud_inject(d, CLEAR_WORDS);
 }
 
-/* reap old read-table slots. DimTbTDeleteRoutePicture (ClearTblSeqNo) deletes EVERY slot whose routeSeqNo is
- * <= the one passed - a route-progression "clear up to here", not a single-key delete. We double-buffer with a
- * rising routeSeqNo (a fresh slot per maneuver), so after switching the arrow to the new slot we pass
- * (newSlot - 1) to reap the old slot (and any skipped ones) while the new, higher one survives. */
-static int hud_delete_route(DWORD routeSeq)
+/* drop our read-table slot (DimTbTDeleteRoutePicture) so that, mid re-guide, a keyed arrow is dropped by the
+ * gate instead of painting the slot's previous (now wrong) glyph. The new glyph re-renders under the same key. */
+static int hud_delete_route(void)
 {
   DWORD d[2];
-  d[0] = 0x000E000F;                                   /* DimTbTDeleteRoutePicture -> ClearTblSeqNo(<= routeSeq) */
-  d[1] = routeSeq;                                     /* reap every slot with routeSeqNo <= this */
+  d[0] = 0x000E000F;                                   /* DimTbTDeleteRoutePicture */
+  d[1] = HUD_ROUTE;                                    /* routeSeqNo */
   return hud_inject(d, 2);
 }
 
 /* ---- an Android Auto maneuver -> the glyph fields. routeDir drives the HUD arrow; crossInfoDspDir drives the
  * cluster arrow on units that show the TBT area on the driver display. No HUD glyph exists for a U-turn, so it
- * takes the nearest sharp turn. Returns 1 if a glyph should be shown, 0 for the text-only maneuvers (arrive,
- * ferry): "continue straight" and "merge" DO get the straight-ahead glyph (routeDir 0). ---- */
-static int map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
+ * takes the nearest sharp turn. ---- */
+static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
 {
   *sym = 1;                                             /* normal-turn class */
   *cdir = 0;                                            /* a plain arrow, no drawn cross-roads */
   switch (sign) {
-    case AA_SIGN_STRAIGHT:    *rdir = 0;  *cdsp = 0; break;   /* straight-ahead glyph */
+    case AA_SIGN_STRAIGHT:    *rdir = 0;  *cdsp = 0; break;
     case AA_SIGN_SLIGHT_RIGHT:*rdir = 2;  *cdsp = 1; break;
     case AA_SIGN_RIGHT:       *rdir = 4;  *cdsp = 2; break;
     case AA_SIGN_SHARP_RIGHT: *rdir = 6;  *cdsp = 3; break;
@@ -423,22 +414,13 @@ static int map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cdi
     case AA_SIGN_SLIGHT_LEFT: *rdir = 14; *cdsp = 7; break;
     case AA_SIGN_FORK_RIGHT:  *rdir = 2;  *cdsp = 1; break;   /* keep right */
     case AA_SIGN_FORK_LEFT:   *rdir = 14; *cdsp = 7; break;   /* keep left */
-    case AA_SIGN_MERGE:       *rdir = 0;  *cdsp = 0; break;   /* merge ~ continue: the straight-ahead glyph */
-    case AA_SIGN_ROUND_RIGHT:                                              /* roundabout: point the exit arrow by AA's exit bearing, */
-    case AA_SIGN_ROUND_LEFT: {                                             /* not a fixed 90 deg. exit 1/2/3 ~ angle 90/180/270; heading change = 180 - angle */
-      *sym = 0x10;                                                         /* roundabout class */
-      if (exit_angle > 0) {
-        int hc = (sign == AA_SIGN_ROUND_RIGHT) ? 180 - exit_angle : exit_angle - 180;   /* degrees, + is right; mirrored where traffic circles the other way */
-        int steps = ((((hc * 2 + (hc >= 0 ? 22 : -22)) / 45) % 16) + 16) % 16;           /* -> 22.5 deg/step routeDir: 0 straight, 4 right, 12 left */
-        *rdir = (DWORD)steps; *cdsp = (DWORD)(steps / 2);
-      } else { *rdir = (sign == AA_SIGN_ROUND_RIGHT) ? 4u : 12u; *cdsp = (sign == AA_SIGN_ROUND_RIGHT) ? 2u : 6u; }   /* no angle given: a generic exit */
-      break;
-    }
-    case AA_SIGN_THERE:       *rdir = 0;  *cdsp = 0; return 0;   /* arriving: text only, no glyph */
+    case AA_SIGN_MERGE:       *rdir = 0;  *cdsp = 0; break;
+    case AA_SIGN_ROUND_RIGHT: *sym = 0x10; *rdir = 4;  *cdsp = 2; break;   /* roundabout class */
+    case AA_SIGN_ROUND_LEFT:  *sym = 0x10; *rdir = 12; *cdsp = 6; break;
+    case AA_SIGN_THERE:       *rdir = 0;  *cdsp = 0; break;   /* arriving */
     case AA_SIGN_FERRY:
-    default:                  *rdir = 0;  *cdsp = 0; return 0;   /* ferry / unknown: text only, no glyph */
+    default:                  *rdir = 0;  *cdsp = 0; break;
   }
-  return 1;                                             /* a glyph to show */
 }
 
 /* how the thread paces a maneuver: wait this long after a guide before showing the keyed arrow (the glyph
@@ -447,11 +429,12 @@ static int map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cdi
  * flowing - it holds the nav layout and picks up the new glyph the instant it finishes rendering. */
 #define HUD_RENDER_MS  1200u
 #define HUD_REFRESH_MS  700u
-/* guidance can drop for a moment mid-route - a reroute, a tap on the phone's map, an arrival on a multi-stop
- * trip (AA 0x8003 state 2). On the first such tick we clear the arrow pictograph but keep the keyed slot up, so
- * the nav layout holds through a brief pause instead of blinking; only if the pause outlasts this grace do we
- * really deactivate (back to the plain cluster layout). Kept short so the end of a route still clears promptly. */
-#define HUD_END_GRACE 4000u
+/* guidance can drop for a moment mid-route - a reroute, a tap on the phone's map, a transient non-guiding state
+ * the phone sends (AA 0x8003 state 2). Deactivating on the first such tick blinks the HUD out of the nav layout,
+ * so hold the last (still-passing) frame this long before a real deactivate; a brief drop then never shows, and
+ * a true guidance end still clears after the grace. (The per-turn flash was never this - it was the cold-start
+ * gate-drop from re-keying the glyph slot every maneuver; the neutral + reused key below never drops.) */
+#define HUD_END_GRACE 3000u
 
 /* ---- how close a turn must be before the ARROW lights on the windshield, by road speed. The driver display
  * shows the turn the whole time (src/dim.c); the HUD, like the car's own navigation, raises the arrow only on
@@ -459,30 +442,23 @@ static int map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cdi
  * (car_speed_kmh, src/car.c); with no fix yet (-1) a middle distance is used. Tune the three bands to taste. */
 static int hud_near_m(int speed_kmh)
 {
-  if (speed_kmh < 0)   return 500;                     /* no GPS fix yet: a sensible middle distance */
-  if (speed_kmh < 60)  return 150;                     /* town, up to ~37 mph: about 500 ft */
-  if (speed_kmh < 100) return 500;                     /* arterial/rural, ~37-62 mph: about 0.3 mi */
-  return 1600;                                         /* highway, over ~62 mph: about 1 mile */
+  if (speed_kmh < 0)  return 450;                      /* no GPS fix yet: a sensible middle distance */
+  if (speed_kmh < 50) return 150;                      /* town, under ~30 mph: about 500 ft */
+  if (speed_kmh < 90) return 500;                      /* arterial/rural, ~30-55 mph: about 0.3 mi */
+  return 1600;                                         /* highway, over ~55 mph: about 1 mile */
 }
 
-/* ---- the thread. Double-buffered glyph slots so the cluster never leaves the nav layout: a maneuver with a
- * glyph rasterizes into a FRESH routeSeqNo (disp_seq = the slot on screen, pend_seq = the one rendering,
- * alloc_seq = the next id). While the new glyph renders we keep the OLD slot's keyed frame up with the HUD
- * pictograph blanked (nav layout held, no stale direction); once it is ready we point the arrow at the new slot
- * and reap the old (DimTbTDeleteRoutePicture <= pend_seq-1). We never send a bare no-glyph neutral while guiding
- * - the cluster renders that as the plain (non-nav) layout, which was the per-turn flicker; only cold start,
- * before any slot exists, uses it. ---- */
+/* ---- the thread ---- */
 static DWORD hud_thread(void *unused)
 {
   static ui_state u;
   static char last_dist[64], last_road[176];
   int active = 0, last_sign = -1, armed = 0, turning = 0, last_near = -1, end_pending = 0;
   DWORD guide_at = 0, frame_at = 0, end_at = 0;
-  DWORD disp_seq = 0, pend_seq = 0, alloc_seq = HUD_ROUTE;   /* the slot shown, the slot rendering, the next id to hand out (0 = no slot yet) */
   (void)unused;
 
   for (;; Sleep(300)) {
-    if (!g_set.hud) { if (active && q_ready) hud_deactivate(); active = 0; last_sign = -1; last_near = -1; disp_seq = pend_seq = 0; continue; }
+    if (!g_set.hud) { if (active && q_ready) hud_deactivate(); active = 0; last_sign = -1; last_near = -1; continue; }
     if (!hud_open()) continue;                          /* the HMI is not up yet; try again */
 
     session_ui(&u);
@@ -490,13 +466,10 @@ static DWORD hud_thread(void *unused)
     int want = u.stage == AA_RUNNING && u.guiding && sign;
 
     if (!want) {
-      if (active) {                                     /* guidance paused (reroute, phone map tapped, an arrival - AA 0x8003 state 2): hold the nav layout through the grace before a real teardown */
-        if (!end_pending) {
-          end_pending = 1; end_at = GetTickCount();
-          if (disp_seq) hud_far(disp_seq, last_dist, last_road);   /* clear the arrow but keep the keyed slot up, so the pause holds the nav layout instead of a stale arrow */
-        } else if (GetTickCount() - end_at >= HUD_END_GRACE) {
+      if (active) {                                     /* don't tear the layout down on a momentary drop: wait out HUD_END_GRACE first */
+        if (!end_pending) { end_pending = 1; end_at = GetTickCount(); }
+        else if (GetTickCount() - end_at >= HUD_END_GRACE) {
           hud_deactivate(); active = 0; last_sign = -1; last_near = -1; end_pending = 0; last_dist[0] = last_road[0] = 0;
-          disp_seq = pend_seq = 0;
           LOG("[hud] guidance ended: the nav layout is deactivated");
         }
       }
@@ -507,62 +480,40 @@ static DWORD hud_thread(void *unused)
     int text_changed = !str_eq(u.distance, last_dist) || !str_eq(u.turn, last_road);
     int speed = car_speed_kmh();
     int near = u.distance_m >= 0 && u.distance_m <= hud_near_m(speed);   /* within arrow range for this speed */
-    if (active && sign == last_sign && last_near == 1) near = 1;         /* latch: once a turn is near, keep it near for the rest of this maneuver - the distance only shrinks as you approach, so a speed-band edge or a GPS wobble must never drop the arrow back off */
     DWORD now = GetTickCount();
 
-    if (!active || sign != last_sign) {                 /* a NEW maneuver: render its glyph into a fresh slot while the old slot keeps the nav layout up */
+    if (!active || sign != last_sign) {                 /* a new maneuver: clear the old glyph, guide, show neutral */
       DWORD sym, rdir, cdir, cdsp;
-      int has_glyph = map_dir(sign, u.exit_angle, &sym, &rdir, &cdir, &cdsp);
+      map_dir(sign, &sym, &rdir, &cdir, &cdsp);
       LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s (%d m, %d km/h, %s)", sign, sym, rdir, u.distance, u.turn, u.distance_m, speed, near ? "near" : "far");
-      turning = has_glyph;                              /* every turn, the straight-ahead (straight/merge) and the roundabout have a glyph; only arrive/ferry do not */
-      if (has_glyph) {
-        pend_seq = alloc_seq++;                          /* a fresh slot id: CreatePicture only rasterizes into an empty slot, so a new key is what forces the new glyph to render */
-        hud_guide(pend_seq, sym, rdir, cdir, cdsp);
-        guide_at = frame_at = now;
-        armed = 0;
-        if (disp_seq) hud_far(disp_seq, u.distance, u.turn);   /* hold the nav layout on the still-live old slot (HUD pictograph blank) through the render */
-        else          hud_neutral(u.distance, u.turn, near);   /* cold start: no slot yet - the neutral for a moment (plain-ish, but nav is only just starting) */
-      } else {                                           /* arrive/ferry: no glyph. keep the old slot up (blank pictograph, text) so we hold the nav layout rather than drop to plain */
-        armed = 1;
-        if (disp_seq) hud_far(disp_seq, u.distance, u.turn);
-        else          hud_neutral(u.distance, u.turn, near);
-        frame_at = now;
-      }
+      hud_neutral(u.distance, u.turn, near);            /* FIRST: the arrow-less nav layout (slot-independent, always passes) becomes the shown frame, masking the old arrow - so the delete below cannot flash an empty layout before it lands. If far, drop the HUD text too so the mask is already clear */
+      hud_delete_route();                               /* now drop the stale glyph so a keyed arrow can't paint the old direction */
+      hud_guide(sym, rdir, cdir, cdsp);                 /* start rasterizing the new glyph into the same slot, even while the turn is still too far to show the arrow */
+      guide_at = frame_at = now;
+      armed = 0;
+      turning = (rdir != 0);                            /* straight/merge/arrive have no turn glyph: stay on neutral */
       last_near = near;
       active = 1; last_sign = sign;
       fmt(last_dist, sizeof last_dist, "%s", u.distance);
       fmt(last_road, sizeof last_road, "%s", u.turn);
-    } else if (turning && !armed) {                     /* glyph still rendering: keep the old slot up, then switch the arrow to the new slot once it has rasterized */
-      if (near != last_near) { last_near = near; frame_at = now - HUD_REFRESH_MS; }
-      if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
-        if (disp_seq) hud_far(disp_seq, u.distance, u.turn);   /* old slot: nav layout held, HUD pictograph blank - never the wrong direction, never plain */
-        else          hud_neutral(u.distance, u.turn, near);
-        frame_at = now;
-        fmt(last_dist, sizeof last_dist, "%s", u.distance);
-        fmt(last_road, sizeof last_road, "%s", u.turn);
-      }
-      if (now - guide_at >= HUD_RENDER_MS) {              /* the new glyph is ready: point the arrow at the new slot, then reap the old slot(s) it displaced */
-        if (near) hud_arrow(pend_seq, u.distance, u.turn); else hud_far(pend_seq, u.distance, u.turn);
-        hud_delete_route(pend_seq - 1);                  /* ClearTblSeqNo <= pend_seq-1 reaps the old slot (and any skipped ones); the new, higher slot survives */
-        LOG("[hud] glyph ready: the arrow is on slot %u (reaped <= %u)", pend_seq, pend_seq - 1);
-        disp_seq = pend_seq; pend_seq = 0;
-        frame_at = now; armed = 1;
-      }
-    } else if (turning) {                                /* a turn, armed: heartbeat the keyed arrow on the live slot - NEAR shows the pictograph, FAR blanks it (the driver display keeps the turn) */
-      if (near != last_near) {
+    } else if (turning) {                               /* a turn: NEAR shows the arrow + text on both surfaces; FAR clears the windshield, the driver display keeps the turn */
+      if (near != last_near) {                          /* crossed the distance line within this maneuver: re-assert at once */
         LOG("[hud] the turn is now %s (%d m, %d km/h)", near ? "near: the HUD shows the arrow" : "far: the HUD is clear, the driver display keeps the turn", u.distance_m, speed);
-        last_near = near; frame_at = now - HUD_REFRESH_MS;   /* (unsigned, wrap-safe) makes the heartbeat fire this tick with the new state */
+        last_near = near;
+        frame_at = now - HUD_REFRESH_MS;                /* (unsigned, wrap-safe) makes the heartbeat fire this tick with the new state */
       }
-      if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
-        if (near) hud_arrow(disp_seq, u.distance, u.turn); else hud_far(disp_seq, u.distance, u.turn);
-        frame_at = now;
+      if (!armed) {                                     /* glyph still rendering: hold the neutral (clear the HUD text too if far), then arm the arrow */
+        if (text_changed) { hud_neutral(u.distance, u.turn, near); frame_at = now;
+                            fmt(last_dist, sizeof last_dist, "%s", u.distance);
+                            fmt(last_road, sizeof last_road, "%s", u.turn); }
+        if (now - guide_at >= HUD_RENDER_MS) { if (near) hud_arrow(u.distance, u.turn); else hud_far(u.distance, u.turn); frame_at = now; armed = 1; }
+      } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
+        if (near) hud_arrow(u.distance, u.turn); else hud_far(u.distance, u.turn); frame_at = now;
         fmt(last_dist, sizeof last_dist, "%s", u.distance);
         fmt(last_road, sizeof last_road, "%s", u.turn);
       }
-    } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {   /* arrive/ferry: keep the old slot up (blank pictograph, text), holding the nav layout */
-      if (disp_seq) hud_far(disp_seq, u.distance, u.turn);
-      else          hud_neutral(u.distance, u.turn, near);
-      frame_at = now;
+    } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {       /* straight/arrive: no glyph; the neutral holds the nav layout (HUD text only when near) */
+      hud_neutral(u.distance, u.turn, near); frame_at = now;
       fmt(last_dist, sizeof last_dist, "%s", u.distance);
       fmt(last_road, sizeof last_road, "%s", u.turn);
     }
