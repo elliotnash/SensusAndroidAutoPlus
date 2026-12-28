@@ -125,21 +125,22 @@ no-arrow → the correct arrow, never a wrong direction. The arrow is re-sent on
 guide, in steps of 22.5 degrees clockwise from straight, snapped to the nearest glyph the unit has: straight, slight, normal and sharp to each side. An
 Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph to the roundabout class; a U-turn, which has no glyph, takes the nearest sharp
 turn. A plain "continue straight" has no turn glyph either, so it simply holds the neutral layout. The arrow text is the same distance and road the driver
-display shows.
+display shows. The arrow comes on only as the turn nears: the driver display names every turn the whole time, but the windshield stays clear until the turn is
+close — and "close" reaches further ahead at speed, about 500 ft in town and up to a mile on the highway, judged from the car's GPS road speed (the distance to
+the turn comes from the phone, the speed from the IHU's GNSS feed).
 
 The mailbox is shared with the unit's own HMI, so the app takes the lock, writes only when the box is idle, wakes the server and runs its handshake, and
 puts the box back to idle if the server does not answer — so a bad moment costs one dropped frame, never a stuck HMI. In the log, `[hud]` lines say which
 maneuver was sent and whether the server took it. Anything unexpected is cleared by a restart of the car.
 
 **How far it has got.** The mechanism was read out of `DIMManager.exe`, confirmed on a car (an XC60 of 2019, parked, engine on) with a separate test tool, and
-driven in the app. The first drive after this rework fixed two problems seen earlier — the arrow briefly flashed the previous turn's direction, and between turns the display
-fell out of the navigation layout — and a later drive confirmed it: the layout now holds the whole route, the way the car's own navigation does. Two smaller
-things from that drive have follow-up fixes awaiting another drive: an occasional one-frame blink at a turn (the old glyph was dropped a moment before its
-replacement was shown — now the arrow-less layout is put up first, so nothing flashes empty), and guidance end, which used to stay in the navigation layout
-showing "Calculating…" and now sends a deactivation (the captured frame with the show flag cleared and no items) to leave it. Still rough: the guide is a real
-captured one with only its direction and key changed, and its lane markings are turned off for now (the lane count and arrays are zeroed), to be filled from the
-phone next; a U-turn shows the nearest sharp turn (the real U-turn glyph is a separate maneuver class, not yet wired); and the car's trick of hiding a far turn
-on the windshield while still naming it on the driver display is not copied. If you try it, send the [log](#logs) with the `[hud]` lines.
+driven in the app. The first drive after an earlier rework fixed two problems — the arrow briefly flashed the previous turn's direction, and between turns the display
+fell out of the navigation layout — and later drives confirmed both, along with the clean exit at the end of a route: the display now leaves the navigation
+layout instead of sitting on "Calculating…". One rough edge survives those drives: an occasional one-frame blink at a turn (putting the arrow-less layout up
+before the glyph is swapped reduced it but has not killed it; it is being pinned alongside a full capture of the car's glyph table). Still rough or unproven: the
+distance bands that decide "close" want tuning on a drive; the guide is a real captured one with only its direction and key changed, and its lane markings are
+turned off for now (the lane count and arrays are zeroed), to be filled from the phone next; and a U-turn shows the nearest sharp turn (the real U-turn glyph is a
+separate maneuver class, not yet wired). If you try it, send the [log](#logs) with the `[hud]` lines.
 
 ## The small view
 Above the phone's picture, where the car itself takes the touches, stands the next turn while the phone guides (sign, distance, road), otherwise the song with its cover, otherwise the name of the app.

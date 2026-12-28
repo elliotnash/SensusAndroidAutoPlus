@@ -27,6 +27,12 @@
  * correct arrow, never the wrong direction. A straight/arrive maneuver has no turn glyph, so we simply keep the
  * neutral refreshed, which holds the nav layout the whole way.
  *
+ * Like the car's own navigation, the arrow lights only as the turn APPROACHES. The driver display names every
+ * turn throughout (src/dim.c), but the HUD holds the arrow-less neutral until the turn is within hud_near_m() of
+ * the car - near in town, from further out at speed, the road speed being the GNSS course-over-ground
+ * (car_speed_kmh, src/car.c). The distance comes from the phone in metres (ui_state.distance_m). A still-distant
+ * turn keeps its glyph rasterizing in the background, so the arrow is ready the instant the car comes in range.
+ *
  * The HUD turn DIRECTION is the ManeuverIcon field routeDir (word 72): a 22.5 deg/step angle clockwise from
  * straight, snapped to the nearest glyph - 0 straight, 2 slight right, 4 right, 6 sharp right, 10 sharp left,
  * 12 left, 14 slight left (180 deg / U-turn has no glyph). The maneuver CLASS is symbolType (word 70): 1 a
@@ -400,17 +406,29 @@ static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
 #define HUD_RENDER_MS  1200u
 #define HUD_REFRESH_MS  700u
 
+/* ---- how close a turn must be before the ARROW lights on the windshield, by road speed. The driver display
+ * shows the turn the whole time (src/dim.c); the HUD, like the car's own navigation, raises the arrow only on
+ * approach - near in town, from much further out on the highway. Speed is the GNSS course-over-ground
+ * (car_speed_kmh, src/car.c); with no fix yet (-1) a middle distance is used. Tune the three bands to taste. */
+static int hud_near_m(int speed_kmh)
+{
+  if (speed_kmh < 0)  return 450;                      /* no GPS fix yet: a sensible middle distance */
+  if (speed_kmh < 50) return 150;                      /* town, under ~30 mph: about 500 ft */
+  if (speed_kmh < 90) return 500;                      /* arterial/rural, ~30-55 mph: about 0.3 mi */
+  return 1600;                                         /* highway, over ~55 mph: about 1 mile */
+}
+
 /* ---- the thread ---- */
 static DWORD hud_thread(void *unused)
 {
   static ui_state u;
   static char last_dist[64], last_road[176];
-  int active = 0, last_sign = -1, armed = 0, turning = 0;
+  int active = 0, last_sign = -1, armed = 0, turning = 0, last_near = -1;
   DWORD guide_at = 0, frame_at = 0;
   (void)unused;
 
   for (;; Sleep(300)) {
-    if (!g_set.hud) { if (active && q_ready) hud_deactivate(); active = 0; last_sign = -1; continue; }
+    if (!g_set.hud) { if (active && q_ready) hud_deactivate(); active = 0; last_sign = -1; last_near = -1; continue; }
     if (!hud_open()) continue;                          /* the HMI is not up yet; try again */
 
     session_ui(&u);
@@ -418,40 +436,48 @@ static DWORD hud_thread(void *unused)
     int want = u.stage == AA_RUNNING && u.guiding && sign;
 
     if (!want) {
-      if (active) { hud_deactivate(); active = 0; last_sign = -1; last_dist[0] = last_road[0] = 0;
+      if (active) { hud_deactivate(); active = 0; last_sign = -1; last_near = -1; last_dist[0] = last_road[0] = 0;
                     LOG("[hud] guidance ended: the nav layout is deactivated"); }
       continue;
     }
 
     int text_changed = !str_eq(u.distance, last_dist) || !str_eq(u.turn, last_road);
+    int speed = car_speed_kmh();
+    int near = u.distance_m >= 0 && u.distance_m <= hud_near_m(speed);   /* within arrow range for this speed */
     DWORD now = GetTickCount();
 
     if (!active || sign != last_sign) {                 /* a new maneuver: clear the old glyph, guide, show neutral */
       DWORD sym, rdir, cdir, cdsp;
       map_dir(sign, &sym, &rdir, &cdir, &cdsp);
-      LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s", sign, sym, rdir, u.distance, u.turn);
+      LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s (%d m, %d km/h, %s)", sign, sym, rdir, u.distance, u.turn, u.distance_m, speed, near ? "near" : "far");
       hud_neutral(u.distance, u.turn);                  /* FIRST: the arrow-less nav layout (slot-independent, always passes) becomes the shown frame, masking the old arrow - so the delete below cannot flash an empty layout before it lands */
       hud_delete_route();                               /* now drop the stale glyph so a keyed arrow can't paint the old direction */
-      hud_guide(sym, rdir, cdir, cdsp);                 /* start rasterizing the new glyph into the same slot */
+      hud_guide(sym, rdir, cdir, cdsp);                 /* start rasterizing the new glyph into the same slot, even while the turn is still too far to show the arrow */
       guide_at = frame_at = now;
       armed = 0;
       turning = (rdir != 0);                            /* straight/merge/arrive have no turn glyph: stay on neutral */
+      last_near = near;
       active = 1; last_sign = sign;
       fmt(last_dist, sizeof last_dist, "%s", u.distance);
       fmt(last_road, sizeof last_road, "%s", u.turn);
-    } else if (turning && !armed) {                     /* a turn, glyph still rendering: keep the neutral fresh, then arm the arrow */
-      if (text_changed) { hud_neutral(u.distance, u.turn); frame_at = now;
-                          fmt(last_dist, sizeof last_dist, "%s", u.distance);
-                          fmt(last_road, sizeof last_road, "%s", u.turn); }
-      if (now - guide_at >= HUD_RENDER_MS) { hud_arrow(u.distance, u.turn); frame_at = now; armed = 1; }
-    } else if (turning) {                               /* a turn, arrow armed: heartbeat it (dropped -> the held neutral stays until the glyph lands) */
-      if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
-        hud_arrow(u.distance, u.turn); frame_at = now;
-        fmt(last_dist, sizeof last_dist, "%s", u.distance);
-        fmt(last_road, sizeof last_road, "%s", u.turn);
+    } else {
+      if (near != last_near) {                          /* crossed the distance line within this maneuver: re-assert the frame at once */
+        LOG("[hud] the turn is now %s (%d m, %d km/h)", near ? "near: the HUD arrow comes on" : "far: the HUD arrow goes off, the driver display keeps the turn", u.distance_m, speed);
+        last_near = near;
+        frame_at = now - HUD_REFRESH_MS;                /* (unsigned, wrap-safe) makes the branch below fire this tick */
       }
-    } else {                                            /* straight/arrive: heartbeat the neutral to hold the nav layout, no arrow */
-      if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
+      if (turning && near) {                            /* a turn within range: show the keyed arrow (once the glyph has had time to render), then heartbeat it */
+        if (!armed) {
+          if (text_changed) { hud_neutral(u.distance, u.turn); frame_at = now;
+                              fmt(last_dist, sizeof last_dist, "%s", u.distance);
+                              fmt(last_road, sizeof last_road, "%s", u.turn); }
+          if (now - guide_at >= HUD_RENDER_MS) { hud_arrow(u.distance, u.turn); frame_at = now; armed = 1; }
+        } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
+          hud_arrow(u.distance, u.turn); frame_at = now;
+          fmt(last_dist, sizeof last_dist, "%s", u.distance);
+          fmt(last_road, sizeof last_road, "%s", u.turn);
+        }
+      } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {     /* too far, or straight/arrive: the neutral holds the nav layout with no arrow */
         hud_neutral(u.distance, u.turn); frame_at = now;
         fmt(last_dist, sizeof last_dist, "%s", u.distance);
         fmt(last_road, sizeof last_road, "%s", u.turn);

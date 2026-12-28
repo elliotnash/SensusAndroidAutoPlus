@@ -720,7 +720,7 @@ static void on_navigation(aa *s, int id, const u8 *p, u32 n)
       if (unit == 3 || unit == 5 || ((unit == 2 || unit == 4) && shown < 10000 && shown % 1000 >= 100)) fmt(d, sizeof d, "%d.%d %s", shown / 1000, shown % 1000 / 100, unit_name(unit));
       else fmt(d, sizeof d, "%d %s", shown / 1000, unit_name(unit));
     } else meters(d, sizeof d, m);
-    event(s, AA_EV_DISTANCE, 0, 0, d);
+    event(s, AA_EV_DISTANCE, m < 0 ? 0 : m, 0, d);
   } else if (id == 0x8006) {                           /* the steps ahead: the first is the next */
     if (!inner(p, n, 1, &r)) return;
     int there = inner(r.data, r.len, 1, &q), what = there ? (int)pb_get(q.data, q.len, 1, 0) : 0;
@@ -731,10 +731,10 @@ static void on_navigation(aa *s, int id, const u8 *p, u32 n)
     lanes(s, r.data, r.len);
   } else if (id == 0x8007) {
     if (!inner(p, n, 1, &r) || !inner(r.data, r.len, 1, &q)) return;
-    int unit = (int)pb_get(q.data, q.len, 3, 0);
+    int unit = (int)pb_get(q.data, q.len, 3, 0), m = (int)pb_get(q.data, q.len, 1, 0);
     if (inner(q.data, q.len, 2, &x)) { copy_text(t, 40, &x); fmt(d, sizeof d, "%s%s%s", t, unit_name(unit)[0] ? " " : "", unit_name(unit)); }
-    else meters(d, sizeof d, (int)pb_get(q.data, q.len, 1, 0));
-    event(s, AA_EV_DISTANCE, 0, 0, d);
+    else meters(d, sizeof d, m);
+    event(s, AA_EV_DISTANCE, m < 0 ? 0 : m, 0, d);
   }
 }
 

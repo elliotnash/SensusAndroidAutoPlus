@@ -111,6 +111,7 @@ void session_show(void);
 void session_video_again(void);
 int  car_small_display(void);                           /* 1: the car says it has the 8-inch one, which shows no picture of an app. Never on an IHU 3.0 */
 int  car_display_view(void);                            /* what the car's menu has the driver display show, 0 to 2, -1 not known. 2 is taken for the map: by the order of the menu, not proven */
+int  car_speed_kmh(void);                               /* road speed in km/h from the GNSS course-over-ground (QVICIFLocation), -1 until a fix comes */
 void session_map(int on);
 void session_map_again(void);
 void session_map_done(int frames);
@@ -123,7 +124,7 @@ void session_screen(int ours);                         /* the picture can be see
 void session_part(int part);                           /* how much of its height, from the top, in 1/10000: the small view is wide, and the phone is asked to fit into it */
 
 enum { ID_GOOD = 1, ID_UNUSABLE, ID_MISSING };         /* 0: not looked yet */
-typedef struct { int stage, video_bad, connected, projecting, stock_app, identity, sign, guiding, playing, exit;      /* exit: of the roundabout, 0: none */
+typedef struct { int stage, video_bad, connected, projecting, stock_app, identity, sign, guiding, playing, exit, distance_m;      /* exit: of the roundabout, 0: none. distance_m: metres to the next turn, -1 not known */
                  char head[80], detail[260], turn[170], distance[60], title[170], artist[170], album[170], phone[120], lanes[64]; } ui_state;
 void session_ui(ui_state *u);
 void ui_far(char *to, int cap, const ui_state *u);     /* how far, and the exit of a roundabout: "350 m, exit 2" */

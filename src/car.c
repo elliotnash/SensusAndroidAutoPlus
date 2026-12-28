@@ -31,6 +31,29 @@ static void *const hu_calls[20] = { (void *)hu_gone, (void *)hu_other, (void *)h
                                     (void *)hu_other, (void *)hu_other, (void *)hu_other, (void *)hu_other, (void *)hu_other, (void *)hu_other, (void *)hu_other, (void *)hu_other, (void *)hu_other, (void *)hu_other };
 static const void *const hu_listener[1] = { hu_calls };
 
+/* ---- road speed: QVICIFLocation's GNSS stream. The car's HUInfo speed message (above) is only a coarse
+ * restriction LEVEL, not a value; the real road speed is the GNSS course-over-ground. The 24-byte
+ * QVICIF_GNSS_Info reaches the callback (AbstractQVICIFLocationCallback vtable slot 1) as six words passed by
+ * value, then a SatInfo* and a count; speed is the u16 at byte 12 = the low half of the fourth word, in cm/s
+ * (x0.036 -> km/h). Reverse-engineered and confirmed on-car in the sibling sensus-homeassistant project
+ * (its docs/victoria-telemetry.md; GNSS fields pinned on a known 2026-12-26 drive). The callback object is a
+ * hand-built vtable, exactly like hu_listener above; it is static, so its destructor never frees. ---- */
+static volatile int gnss_speed_cms = -1;               /* -1: no fix yet */
+static void *gnss_dtor(void *self, unsigned flags) { (void)flags; return self; }
+static void gnss_on(void *self, u32 w0, u32 w1, u32 w2, u32 w3, u32 w4, u32 w5, void *sats, int n)
+{
+  (void)self; (void)w0; (void)w1; (void)w2; (void)w4; (void)w5; (void)sats; (void)n;
+  __atomic_store_n(&gnss_speed_cms, (int)(w3 & 0xFFFF), __ATOMIC_RELEASE);   /* QVICIF_GNSS_Info speed, cm/s */
+}
+static void *const gnss_calls[2] = { (void *)gnss_dtor, (void *)gnss_on };
+static const void *const gnss_listener[1] = { gnss_calls };
+
+int car_speed_kmh(void)
+{
+  int cms = __atomic_load_n(&gnss_speed_cms, __ATOMIC_ACQUIRE);
+  return cms < 0 ? -1 : (cms * 9 + 125) / 250;         /* cm/s -> km/h: x0.036 = x9/250, rounded */
+}
+
 /* ---- what runs ---- */
 typedef struct { DWORD size, usage, id, heap, module, threads, parent; LONG priority; DWORD flags; wchar_t exe[260]; DWORD base, key; } process_entry;
 typedef struct { DWORD size, module, process, global_usage, process_usage; BYTE *base; DWORD bytes; HANDLE handle; wchar_t name[260], path[260]; DWORD flags; } module_entry;
@@ -188,6 +211,18 @@ static DWORD car_thread(void *unused)
   unsigned char (*listen)(void *, const void *) = qvi("?AddEventCallback@QVICIFHUInfo@@QAA_NPBVAbstractQVICIFHUInfoCallBack@@@Z");
   void *hu = info ? info() : 0;
   LOG("[car] the car's speed messages are heard: %d. Until one comes, the phone is told that the car drives", hu && listen ? listen(hu, hu_listener) & 0xFF : 0);
+
+  /* the GNSS stream, for road speed (the HUD uses it to decide how near a turn must be before it shows an arrow) */
+  void *(*loc_get)(void) = qvi("?GetInstance@QVICIFLocation@@SAPAV1@XZ");
+  void (*loc_init)(void *) = qvi("?Initialize@QVICIFLocation@@QAAXXZ");
+  unsigned char (*loc_setcb)(void *, const void *) = qvi("?SetOnEventCallback@QVICIFLocation@@QAA_NPAVAbstractQVICIFLocationCallback@@@Z");
+  unsigned char (*loc_reqgnss)(void *, int) = qvi("?RequestGNSSData@QVICIFLocation@@QBA_N_N@Z");
+  void *loc = loc_get ? loc_get() : 0;
+  if (loc && loc_init && loc_setcb && loc_reqgnss) {
+    loc_init(loc);                                     /* without it nothing is received; a second time it does nothing */
+    loc_setcb(loc, gnss_listener);
+    LOG("[car] the car's GPS speed is heard: %d", loc_reqgnss(loc, 1) & 0xFF);
+  } else LOG("[car] no GPS speed here; the head-up display falls back to a middle distance for its turn arrow");
   const int display = !old_unit();
   for (u32 i = 0; ; i++) {
     int car = dark(), n = g_set.night ? g_set.night == 2 : car;      /* asked with a theme set by hand too: the log then tells what the car says */
