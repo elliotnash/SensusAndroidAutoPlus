@@ -17,15 +17,17 @@
  *     arrow only once its glyph is rasterized; a trailer crossNo of 0xFFFFFFFF passes unconditionally, which we
  *     use for an arrow-less "neutral" frame that still holds the nav layout (speed and limit split to the sides).
  *
- * Because one slot is reused for every maneuver, a plain re-guide serves the PREVIOUS glyph until the new one
- * finishes rendering. So on a maneuver change we (1) show a neutral frame at once - slot-independent (crossNo
- * 0xFFFFFFFF always passes the gate), so it becomes the shown frame immediately, masking the old arrow and
- * holding the nav layout (with the text, no arrow); (2) delete the slot, so a stale keyed arrow is dropped
- * rather than painting the old direction; (3) guide the new glyph. The neutral stays up through that slot
- * surgery (so the delete can't flash an empty layout). Then we re-send the keyed arrow on a short heartbeat:
- * the gate drops it until the glyph is ready, then shows it. Net on screen: old arrow -> brief neutral ->
- * correct arrow, never the wrong direction. A straight/arrive maneuver has no turn glyph, so we simply keep the
- * neutral refreshed, which holds the nav layout the whole way.
+ * Because one slot is reused for every maneuver, a re-guide overwrites it IN PLACE and serves the PREVIOUS glyph
+ * until the new one finishes rendering. So on a maneuver change we (1) show a neutral frame at once -
+ * slot-independent (crossNo 0xFFFFFFFF always passes the gate), so it becomes the shown frame immediately,
+ * masking the old arrow and holding the nav layout (with the text, no arrow); (2) guide the new glyph into the
+ * same slot. We do NOT delete the slot: the old picture staying valid is what keeps BOTH surfaces in the nav
+ * layout through the render (deleting it drops them to the plain non-nav layout for ~0.5 s), and since the shown
+ * frame is the neutral - never a frame keyed to the slot - the stale glyph is never painted. Then we re-send the
+ * keyed arrow on a short heartbeat, but only after ~1 s (HUD_RENDER_MS): by then the overwrite has landed, so
+ * the gate shows the NEW glyph. Net on screen: old arrow -> brief neutral -> correct arrow, never the wrong
+ * direction and never a drop out of the nav layout. A straight/arrive maneuver has no turn glyph, so we simply
+ * keep the neutral refreshed, which holds the nav layout the whole way.
  *
  * Like the car's own navigation, the HUD arrow lights only as the turn APPROACHES, while the driver display keeps
  * the turn the whole time. The cluster splits one frame across both surfaces by the Item's ambRoadNum: with 0 the
@@ -387,16 +389,6 @@ static int hud_deactivate(void)
   return hud_inject(d, CLEAR_WORDS);
 }
 
-/* drop our read-table slot (DimTbTDeleteRoutePicture) so that, mid re-guide, a keyed arrow is dropped by the
- * gate instead of painting the slot's previous (now wrong) glyph. The new glyph re-renders under the same key. */
-static int hud_delete_route(void)
-{
-  DWORD d[2];
-  d[0] = 0x000E000F;                                   /* DimTbTDeleteRoutePicture */
-  d[1] = HUD_ROUTE;                                    /* routeSeqNo */
-  return hud_inject(d, 2);
-}
-
 /* ---- an Android Auto maneuver -> the glyph fields. routeDir drives the HUD arrow; crossInfoDspDir drives the
  * cluster arrow on units that show the TBT area on the driver display. No HUD glyph exists for a U-turn, so it
  * takes the nearest sharp turn. Returns 1 if a glyph should be shown, 0 for the text-only maneuvers (arrive,
@@ -498,9 +490,8 @@ static DWORD hud_thread(void *unused)
       DWORD sym, rdir, cdir, cdsp;
       int has_glyph = map_dir(sign, u.exit_angle, &sym, &rdir, &cdir, &cdsp);
       LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s (%d m, %d km/h, %s)", sign, sym, rdir, u.distance, u.turn, u.distance_m, speed, near ? "near" : "far");
-      hud_neutral(u.distance, u.turn, near);            /* FIRST: the arrow-less nav layout (slot-independent, always passes) becomes the shown frame, masking the old arrow - so the delete below cannot flash an empty layout before it lands. If far, drop the HUD text too so the mask is already clear */
-      hud_delete_route();                               /* now drop the stale glyph so a keyed arrow can't paint the old direction */
-      hud_guide(sym, rdir, cdir, cdsp);                 /* start rasterizing the new glyph into the same slot, even while the turn is still too far to show the arrow */
+      hud_neutral(u.distance, u.turn, near);            /* FIRST: the arrow-less nav layout (crossNo 0xFFFFFFFF, always passes) becomes the shown frame, masking the old arrow with text and no glyph. If far, drop the HUD text too so the mask is already clear */
+      hud_guide(sym, rdir, cdir, cdsp);                 /* re-rasterize the new glyph into the same slot IN PLACE. We do NOT delete the slot first: keeping the old picture valid is what holds the cluster in the nav layout through the ~0.5 s render (deleting it drops both surfaces to the non-nav layout), and because the neutral above is what's shown - never a frame keyed to the slot - the stale glyph is never painted before the arm below */
       guide_at = frame_at = now;
       armed = 0;
       turning = has_glyph;                              /* map_dir says whether this maneuver has a glyph: every turn, the straight-ahead (straight/merge) and the roundabout do; only arrive/ferry stay on the arrow-less neutral */
