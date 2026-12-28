@@ -27,11 +27,16 @@
  * correct arrow, never the wrong direction. A straight/arrive maneuver has no turn glyph, so we simply keep the
  * neutral refreshed, which holds the nav layout the whole way.
  *
- * Like the car's own navigation, the arrow lights only as the turn APPROACHES. The driver display names every
- * turn throughout (src/dim.c), but the HUD holds the arrow-less neutral until the turn is within hud_near_m() of
- * the car - near in town, from further out at speed, the road speed being the GNSS course-over-ground
- * (car_speed_kmh, src/car.c). The distance comes from the phone in metres (ui_state.distance_m). A still-distant
- * turn keeps its glyph rasterizing in the background, so the arrow is ready the instant the car comes in range.
+ * Like the car's own navigation, the HUD arrow lights only as the turn APPROACHES, while the driver display keeps
+ * the turn the whole time. The cluster splits one frame across both surfaces by the Item's ambRoadNum: with 0 the
+ * turn pictograph is drawn on the HUD AND the DIM banner; with 2 the HUD fetches the (empty, for an AA turn) exit
+ * sub-image and so goes blank, while the DIM banner - drawn from the ManeuverIcon direction, independent of
+ * ambRoadNum - still shows it. So we send the keyed arrow either way and set ambRoadNum from the distance: within
+ * hud_near_m() of the car -> 0, beyond it -> 2 (near in town, further out at speed - road speed is the GNSS
+ * course-over-ground, car_speed_kmh, src/car.c; the distance comes from the phone in metres, ui_state.distance_m).
+ * The glyph keeps rasterizing while far, so it is ready the instant the car comes in range. (The HUD still shows
+ * the distance/road TEXT when far; blanking that too, to leave the windshield truly clear, awaits a per-surface
+ * text-item map from the tile bench.)
  *
  * The HUD turn DIRECTION is the ManeuverIcon field routeDir (word 72): a 22.5 deg/step angle clockwise from
  * straight, snapped to the nearest glyph - 0 straight, 2 slight right, 4 right, 6 sharp right, 10 sharp left,
@@ -306,10 +311,19 @@ static int hud_guide(DWORD symbolType, DWORD routeDir, DWORD connectDir, DWORD c
   return hud_inject(g, GUIDE_WORDS);
 }
 
+/* which turn sub-image the Item's ambRoadNum selects - and the per-surface lever. The cluster splits one 0xA06
+ * frame across both surfaces by it: ARROW (0) draws the pictograph on the HUD AND the DIM banner; HIDE (2) points
+ * at the exit sub-image, which an AA surface turn does not have, so the HUD pictograph goes blank while the DIM
+ * banner - drawn from the guide's ManeuverIcon direction, independent of ambRoadNum - still shows the turn.
+ * (RE'd from the on-car tile photos: one frame, two surfaces.) */
+#define HUD_AMB_ARROW 0u
+#define HUD_AMB_HIDE  2u
+
 /* ---- build one TbTArea and inject it: the text items (always) plus, for an arrow, the keyed glyph items.
  * crossNo is the trailer key: HUD_CROSS keys the glyph to our slot (the gate shows it only once the glyph is
- * rasterized); 0xFFFFFFFF tells the gate to show the frame unconditionally, for the arrow-less neutral layout. */
-static int hud_tbt(const char *dist, const char *road, const DWORD *it_type, DWORD crossNo)
+ * rasterized); 0xFFFFFFFF tells the gate to show the frame unconditionally, for the arrow-less neutral layout.
+ * ambNo picks the HUD's turn sub-image: HUD_AMB_ARROW shows it, HUD_AMB_HIDE blanks it (the DIM banner stays). */
+static int hud_tbt(const char *dist, const char *road, const DWORD *it_type, DWORD crossNo, DWORD ambNo)
 {
   static DWORD a[6 + 6 * 16 + 16 * 128 + 5];           /* header + six 16-arrays + sixteen names + trailer */
   static u16 names16[16][180];
@@ -339,15 +353,16 @@ static int hud_tbt(const char *dist, const char *road, const DWORD *it_type, DWO
   a[w++] = HUD_ROUTE;                                  /* trailer: routeSeqNo */
   a[w++] = crossNo;                                    /* tbtInfoCrossNo: HUD_CROSS keyed, 0xFFFFFFFF unconditional */
   a[w++] = 0xFFFFFFFF;                                 /* notGuideTbtInfoNo */
-  a[w++] = 0;                                           /* ambRoadNum */
+  a[w++] = ambNo;                                       /* ambRoadNum: HUD_AMB_ARROW shows the HUD pictograph, HUD_AMB_HIDE blanks it (DIM banner unaffected) */
   a[w++] = 1;                                           /* isApproachingTbT */
   return hud_inject(a, (DWORD)w);
 }
 
-/* the arrow: keyed glyph items, shown by the gate only once the glyph is rasterized under our slot */
-static int hud_arrow(const char *dist, const char *road)   { return hud_tbt(dist, road, IT_TYPE, HUD_CROSS); }
+/* the arrow: keyed glyph items, shown by the gate only once the glyph is rasterized under our slot. ambNo =
+ * HUD_AMB_ARROW draws it on both surfaces; HUD_AMB_HIDE blanks the HUD pictograph but keeps the DIM banner. */
+static int hud_arrow(const char *dist, const char *road, DWORD ambNo) { return hud_tbt(dist, road, IT_TYPE, HUD_CROSS, ambNo); }
 /* the neutral nav layout: the same text, no glyph item, shown unconditionally - holds the layout, no arrow */
-static int hud_neutral(const char *dist, const char *road) { return hud_tbt(dist, road, IT_TYPE_NEUTRAL, 0xFFFFFFFFu); }
+static int hud_neutral(const char *dist, const char *road)            { return hud_tbt(dist, road, IT_TYPE_NEUTRAL, 0xFFFFFFFFu, HUD_AMB_ARROW); }
 
 /* leave the nav layout at guidance end: the captured frame with Header actId->0 and numberOfItems->0, which
  * DimManager reads as a deactivate of the TBT screen (deactId stays 1 = the screen id; crossNo 0xFFFFFFFF in
@@ -460,28 +475,27 @@ static DWORD hud_thread(void *unused)
       active = 1; last_sign = sign;
       fmt(last_dist, sizeof last_dist, "%s", u.distance);
       fmt(last_road, sizeof last_road, "%s", u.turn);
-    } else {
-      if (near != last_near) {                          /* crossed the distance line within this maneuver: re-assert the frame at once */
+    } else if (turning) {                               /* a turn: send the keyed arrow either way; ambNo decides the surfaces */
+      DWORD amb = near ? HUD_AMB_ARROW : HUD_AMB_HIDE;  /* near: arrow on both; far: HUD pictograph off, DIM banner kept */
+      if (near != last_near) {                          /* crossed the distance line within this maneuver: re-assert at once */
         LOG("[hud] the turn is now %s (%d m, %d km/h)", near ? "near: the HUD arrow comes on" : "far: the HUD arrow goes off, the driver display keeps the turn", u.distance_m, speed);
         last_near = near;
-        frame_at = now - HUD_REFRESH_MS;                /* (unsigned, wrap-safe) makes the branch below fire this tick */
+        frame_at = now - HUD_REFRESH_MS;                /* (unsigned, wrap-safe) makes the heartbeat fire this tick with the new ambNo */
       }
-      if (turning && near) {                            /* a turn within range: show the keyed arrow (once the glyph has had time to render), then heartbeat it */
-        if (!armed) {
-          if (text_changed) { hud_neutral(u.distance, u.turn); frame_at = now;
-                              fmt(last_dist, sizeof last_dist, "%s", u.distance);
-                              fmt(last_road, sizeof last_road, "%s", u.turn); }
-          if (now - guide_at >= HUD_RENDER_MS) { hud_arrow(u.distance, u.turn); frame_at = now; armed = 1; }
-        } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
-          hud_arrow(u.distance, u.turn); frame_at = now;
-          fmt(last_dist, sizeof last_dist, "%s", u.distance);
-          fmt(last_road, sizeof last_road, "%s", u.turn);
-        }
-      } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {     /* too far, or straight/arrive: the neutral holds the nav layout with no arrow */
-        hud_neutral(u.distance, u.turn); frame_at = now;
+      if (!armed) {                                     /* glyph still rendering: hold the neutral, then arm the arrow */
+        if (text_changed) { hud_neutral(u.distance, u.turn); frame_at = now;
+                            fmt(last_dist, sizeof last_dist, "%s", u.distance);
+                            fmt(last_road, sizeof last_road, "%s", u.turn); }
+        if (now - guide_at >= HUD_RENDER_MS) { hud_arrow(u.distance, u.turn, amb); frame_at = now; armed = 1; }
+      } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {
+        hud_arrow(u.distance, u.turn, amb); frame_at = now;
         fmt(last_dist, sizeof last_dist, "%s", u.distance);
         fmt(last_road, sizeof last_road, "%s", u.turn);
       }
+    } else if (text_changed || now - frame_at >= HUD_REFRESH_MS) {       /* straight/arrive: no glyph, the neutral holds the nav layout */
+      hud_neutral(u.distance, u.turn); frame_at = now;
+      fmt(last_dist, sizeof last_dist, "%s", u.distance);
+      fmt(last_road, sizeof last_road, "%s", u.turn);
     }
   }
   return 0;
