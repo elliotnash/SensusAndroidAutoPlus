@@ -127,9 +127,10 @@ Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph
 turn. A plain "continue straight" has no turn glyph either, so it simply holds the neutral layout. The arrow text is the same distance and road the driver
 display shows. The arrow comes on only as the turn nears: the driver display keeps the turn the whole time, but the windshield arrow stays dark until the turn is
 close — and "close" reaches further ahead at speed, about 500 ft in town and up to a mile on the highway, judged from the car's GPS road speed (the distance to
-the turn comes from the phone, the speed from the IHU's GNSS feed). One frame drives both screens; which surface draws the arrow is set per-frame by one field
-(the cluster reads it as "which turn image": the real arrow for both, or an absent one that only the windshield honours), so the driver display never loses the
-turn. (For now the windshield still shows the distance and road *text* when far — only the arrow drops; leaving it fully clear needs one more display detail.)
+the turn comes from the phone, the speed from the IHU's GNSS feed). One frame drives both screens: which surface draws the arrow is set per-frame by one field
+(the cluster reads it as "which turn image" — the real arrow for both, or an absent one that only the windshield honours), and the windshield's own text banner
+is a separate item that the far frame leaves empty. So when the turn is far the windshield is left fully clear (speed and limit only) while the driver display
+keeps the whole turn, and when it is close both show the turn — matching the car's own navigation. (Confirmed on-car.)
 
 The mailbox is shared with the unit's own HMI, so the app takes the lock, writes only when the box is idle, wakes the server and runs its handshake, and
 puts the box back to idle if the server does not answer — so a bad moment costs one dropped frame, never a stuck HMI. In the log, `[hud]` lines say which
