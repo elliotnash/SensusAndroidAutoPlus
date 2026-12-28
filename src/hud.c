@@ -399,13 +399,14 @@ static int hud_delete_route(void)
 
 /* ---- an Android Auto maneuver -> the glyph fields. routeDir drives the HUD arrow; crossInfoDspDir drives the
  * cluster arrow on units that show the TBT area on the driver display. No HUD glyph exists for a U-turn, so it
- * takes the nearest sharp turn. ---- */
-static void map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
+ * takes the nearest sharp turn. Returns 1 if a glyph should be shown, 0 for the text-only maneuvers (arrive,
+ * ferry): "continue straight" and "merge" DO get the straight-ahead glyph (routeDir 0). ---- */
+static int map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
 {
   *sym = 1;                                             /* normal-turn class */
   *cdir = 0;                                            /* a plain arrow, no drawn cross-roads */
   switch (sign) {
-    case AA_SIGN_STRAIGHT:    *rdir = 0;  *cdsp = 0; break;
+    case AA_SIGN_STRAIGHT:    *rdir = 0;  *cdsp = 0; break;   /* straight-ahead glyph */
     case AA_SIGN_SLIGHT_RIGHT:*rdir = 2;  *cdsp = 1; break;
     case AA_SIGN_RIGHT:       *rdir = 4;  *cdsp = 2; break;
     case AA_SIGN_SHARP_RIGHT: *rdir = 6;  *cdsp = 3; break;
@@ -416,7 +417,7 @@ static void map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cd
     case AA_SIGN_SLIGHT_LEFT: *rdir = 14; *cdsp = 7; break;
     case AA_SIGN_FORK_RIGHT:  *rdir = 2;  *cdsp = 1; break;   /* keep right */
     case AA_SIGN_FORK_LEFT:   *rdir = 14; *cdsp = 7; break;   /* keep left */
-    case AA_SIGN_MERGE:       *rdir = 0;  *cdsp = 0; break;
+    case AA_SIGN_MERGE:       *rdir = 0;  *cdsp = 0; break;   /* merge ~ continue: the straight-ahead glyph */
     case AA_SIGN_ROUND_RIGHT:                                              /* roundabout: point the exit arrow by AA's exit bearing, */
     case AA_SIGN_ROUND_LEFT: {                                             /* not a fixed 90 deg. exit 1/2/3 ~ angle 90/180/270; heading change = 180 - angle */
       *sym = 0x10;                                                         /* roundabout class */
@@ -427,10 +428,11 @@ static void map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cd
       } else { *rdir = (sign == AA_SIGN_ROUND_RIGHT) ? 4u : 12u; *cdsp = (sign == AA_SIGN_ROUND_RIGHT) ? 2u : 6u; }   /* no angle given: a generic exit */
       break;
     }
-    case AA_SIGN_THERE:       *rdir = 0;  *cdsp = 0; break;   /* arriving */
+    case AA_SIGN_THERE:       *rdir = 0;  *cdsp = 0; return 0;   /* arriving: text only, no glyph */
     case AA_SIGN_FERRY:
-    default:                  *rdir = 0;  *cdsp = 0; break;
+    default:                  *rdir = 0;  *cdsp = 0; return 0;   /* ferry / unknown: text only, no glyph */
   }
+  return 1;                                             /* a glyph to show */
 }
 
 /* how the thread paces a maneuver: wait this long after a guide before showing the keyed arrow (the glyph
@@ -494,14 +496,14 @@ static DWORD hud_thread(void *unused)
 
     if (!active || sign != last_sign) {                 /* a new maneuver: clear the old glyph, guide, show neutral */
       DWORD sym, rdir, cdir, cdsp;
-      map_dir(sign, u.exit_angle, &sym, &rdir, &cdir, &cdsp);
+      int has_glyph = map_dir(sign, u.exit_angle, &sym, &rdir, &cdir, &cdsp);
       LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s (%d m, %d km/h, %s)", sign, sym, rdir, u.distance, u.turn, u.distance_m, speed, near ? "near" : "far");
       hud_neutral(u.distance, u.turn, near);            /* FIRST: the arrow-less nav layout (slot-independent, always passes) becomes the shown frame, masking the old arrow - so the delete below cannot flash an empty layout before it lands. If far, drop the HUD text too so the mask is already clear */
       hud_delete_route();                               /* now drop the stale glyph so a keyed arrow can't paint the old direction */
       hud_guide(sym, rdir, cdir, cdsp);                 /* start rasterizing the new glyph into the same slot, even while the turn is still too far to show the arrow */
       guide_at = frame_at = now;
       armed = 0;
-      turning = (rdir != 0 || sym != 1);                /* straight/merge/arrive have no turn glyph: stay on neutral. A roundabout (sym 0x10) always shows its glyph, even a straight-through exit */
+      turning = has_glyph;                              /* map_dir says whether this maneuver has a glyph: every turn, the straight-ahead (straight/merge) and the roundabout do; only arrive/ferry stay on the arrow-less neutral */
       last_near = near;
       active = 1; last_sign = sign;
       fmt(last_dist, sizeof last_dist, "%s", u.distance);
