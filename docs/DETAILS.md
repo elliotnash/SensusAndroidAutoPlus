@@ -116,16 +116,20 @@ navigation guidance, which the unit's `DIMManager.exe` draws itself from built-i
 DIMManager's own language (`src/hud.c`): its FunctionDB server, a small shared-memory mailbox with named locks and wake events, the same path the unit's
 own HMI uses for the factory navigation.
 
-The display is sticky — whatever last passed its gate stays on screen until something replaces it, with no timeout — and the app owns a single glyph key that
-it reuses for every turn. So each new maneuver is a few messages. First the app *deletes* the old glyph, because the key still points at the previous turn's
-arrow until the new one finishes drawing; it sends a *guide* that names which built-in glyph to draw under that key; and it at once shows a *neutral* frame
-that holds the navigation layout with the distance and road as text but no arrow. The unit's render thread draws the new glyph within about a second; until it
-is ready the keyed *arrow* is dropped and the neutral holds, and the moment it is ready the arrow appears — so the windshield goes previous arrow → brief
-no-arrow → the correct arrow, never a wrong direction. The arrow is re-sent on a short heartbeat to keep the layout up. The direction is an angle field on the
+The display is sticky — whatever last passed its gate stays on screen until something replaces it, with no timeout — and the cluster reads the navigation
+layout off the frame itself: a frame that carries a drawn turn glyph keeps the navigation layout, while a frame with no glyph in it drops the cluster to the
+plain layout (speed and limit split to the sides). So the rule while guiding is to keep a frame with a real glyph on screen at all times. The unit only draws a
+glyph into an *empty* key, so changing the arrow means a fresh key, and the app double-buffers. On each new maneuver it sends a *guide* that draws the new glyph
+under a fresh key, while the old key — still drawn — keeps the navigation layout up: the app shows the old key's frame with the arrow itself blanked, so no
+stale direction lingers. The unit's render thread draws the new glyph within about a second; the moment it is ready the app moves the arrow onto the new key and
+then *deletes* every key up to the old one, which reaps the old frame while the new one survives. The key the arrow points at is thus never empty, so the
+cluster never leaves the navigation layout, and the windshield goes previous arrow → brief no-arrow → the correct arrow, never a wrong direction. The arrow is
+re-sent on a short heartbeat to keep it fresh. The direction is an angle field on the
 guide, in steps of 22.5 degrees clockwise from straight, snapped to the nearest glyph the unit has: straight, slight, normal and sharp to each side. An
 Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph to the roundabout class and points its exit arrow at the exit actually taken,
 from the phone's exit bearing — so the 2nd exit reads as straight through rather than a fixed turn; a U-turn, which has no glyph, takes the nearest sharp
-turn. A plain "continue straight" has no turn glyph either, so it simply holds the neutral layout. The arrow text is the same distance and road the driver
+turn. A "continue straight" takes the straight-ahead glyph, so it too carries a real arrow; only an arrival has none, and there the app holds the previous
+key with the arrow blanked rather than fall to the plain layout. The arrow text is the same distance and road the driver
 display shows. The arrow comes on only as the turn nears: the driver display keeps the turn the whole time, but the windshield arrow stays dark until the turn is
 close — and "close" reaches further ahead at speed, about 500 ft in town and up to a mile on the highway, judged from the car's GPS road speed (the distance to
 the turn comes from the phone, the speed from the IHU's GNSS feed). One frame drives both screens: which surface draws the arrow is set per-frame by one field
@@ -138,13 +142,13 @@ puts the box back to idle if the server does not answer — so a bad moment cost
 maneuver was sent and whether the server took it. Anything unexpected is cleared by a restart of the car.
 
 **How far it has got.** The mechanism was read out of `DIMManager.exe`, confirmed on a car (an XC60 of 2019, parked, engine on) with a separate test tool, and
-driven in the app. The first drive after an earlier rework fixed two problems — the arrow briefly flashed the previous turn's direction, and between turns the display
-fell out of the navigation layout — and later drives confirmed both, along with the clean exit at the end of a route: the display now leaves the navigation
-layout instead of sitting on "Calculating…". A logged drive then traced the occasional blink, and a once-seen fall back to the plain layout, to brief drops of
-the phone's guidance state mid-route (a reroute, a tap on the phone's map, or a transient non-guiding state it sends): the cluster is sticky, so tearing the layout
-down on the first such tick blinks it. The layout is now held through a short grace before any real teardown, and the distance bands were tuned from the same
-drive — the speed cut-offs raised, and "near" latched for the rest of a maneuver so the arrow cannot flip off as the speed wavers at a band edge — both pending a
-drive to confirm. Still rough or unproven: the guide is a real captured one with only its direction and key changed, and its lane markings are turned off for now
+driven in the app. Earlier reworks fixed the arrow briefly flashing the previous turn's direction, and the clean exit at the end of a route: the display now leaves the
+navigation layout instead of sitting on "Calculating…". A city drive then showed the display dropping to the plain layout for about a second at every turn.
+This was traced to the frame the app put up while the next glyph drew: it carried no glyph, and the cluster reads a no-glyph frame as the plain layout. It went
+unnoticed on earlier rural drives, which change maneuver rarely, but hit once a turn the whole way round a town. The fix is the double-buffer above — a real
+glyph is kept on screen the whole time — so the layout no longer drops. A separate short grace holds the layout through brief mid-route drops of the phone's
+guidance state (a reroute, a tap on the phone's map, a transient non-guiding state it sends), and the distance bands were tuned — the speed cut-offs raised, and
+"near" latched for the rest of a maneuver so the arrow cannot flip off as the speed wavers at a band edge. All pending a drive to confirm. Still rough or unproven: the guide is a real captured one with only its direction and key changed, and its lane markings are turned off for now
 (the lane count and arrays are zeroed), to be filled from the phone next; and a U-turn shows the nearest sharp turn (the real U-turn glyph is a separate maneuver
 class, not yet wired). If you try it, send the [log](#logs) with the `[hud]` lines.
 
