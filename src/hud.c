@@ -32,9 +32,15 @@
  * gate; (4) a beat LATER - never on the switch tick, because we cannot tell whether the gate showed or dropped
  * the switch frame, and reaping a slot the shown frame still depends on is itself the flash - delete <= S,
  * reaping the old slot. S := S+1 for next time; the key only ever rises, so a guide always rasterizes a fresh
- * glyph (re-using a key would silently keep the old picture). A straight/arrive maneuver has no turn glyph, so
- * it just shows the neutral (crossNo 0xFFFFFFFF
- * passes the gate unconditionally, no slot dependency) - it can replace the arrow at once and never drops.
+ * glyph (re-using a key would silently keep the old picture). A straight/arrive maneuver has no turn glyph. If it
+ * FOLLOWS A TURN (a keyed arrow is on a rasterized slot) we do NOT swap to the unconditional neutral: the neutral
+ * both leaves the keyed path AND drops the glyph items, a two-fold structure change DimManager cannot promote in
+ * one frame under load, so for a beat it has no finished frame and the cluster falls back to the sticky old arrow
+ * before the neutral lands - a second, subtler form of the same tear-down flash (the arrive/straight flash).
+ * Instead we hide the glyph on the arrow's OWN slot (keyed-hide: the same item structure, ambRoadNum 2 blanks the
+ * HUD pictograph while the DIM banner stays) - no structure change, no gap, the old arrow never flashes back, and
+ * the slot is reaped later by the next turn's cross-fade. The unconditional neutral is used only with no rasterized
+ * arrow in hand (cold start, or a straight after a straight), where there is nothing to tear down.
  *
  * Like the car's own navigation, the HUD arrow lights only as the turn APPROACHES, while the driver display keeps
  * the turn the whole time. The cluster splits one frame across both surfaces by the Item's ambRoadNum: with 0 the
@@ -378,6 +384,11 @@ static int hud_arrow(const char *dist, const char *road, DWORD seq)   { return h
  * leaving the itemID-8 combined name empty blanks the HUD text banner; the DIM banner (itemIDs 1/2/3 + the
  * ManeuverIcon) is untouched. Confirmed on-car as v0.14 var2. */
 static int hud_far(const char *dist, const char *road, DWORD seq)     { return hud_tbt(dist, road, IT_TYPE, HUD_CROSS, HUD_AMB_HIDE, 0, seq); }
+/* KEYED-HIDE: a straight/arrive that FOLLOWS a turn. The same keyed slot and item structure as the arrow (so the
+ * cluster does no re-layout), HUD_AMB_HIDE blanks the pictograph; unlike hud_far the combined flag follows near so
+ * the HUD text banner is kept in town. Lets a straight hold nav on the arrow's own rasterized slot instead of the
+ * unconditional neutral, whose two-fold structure change tears down under load (the arrive/straight flash). */
+static int hud_hide(const char *dist, const char *road, int combined, DWORD seq) { return hud_tbt(dist, road, IT_TYPE, HUD_CROSS, HUD_AMB_HIDE, combined, seq); }
 /* the neutral nav layout: text, no glyph item, shown unconditionally (crossNo 0xFFFFFFFF, no slot dependency) -
  * holds the layout, no arrow. combined=0 drops the HUD text banner too, to hold a clear windshield while far. */
 static int hud_neutral(const char *dist, const char *road, int combined) { return hud_tbt(dist, road, IT_TYPE_NEUTRAL, 0xFFFFFFFFu, HUD_AMB_ARROW, combined, HUD_ROUTE); }
@@ -385,8 +396,8 @@ static int hud_neutral(const char *dist, const char *road, int combined) { retur
 /* ---- the frame currently on screen, so the heartbeat can re-assert exactly it (an arrow keyed to a rasterized
  * slot, or the neutral) and a cross-fade can hold it untouched while the next glyph renders into a fresh key.
  * One hud thread, so file-static is fine. ---- */
-static int  cm_kind;                                   /* 0 = neutral shown, 1 = keyed arrow shown */
-static DWORD cm_seq;                                   /* the key the shown arrow references (cm_kind 1) */
+static int  cm_kind;                                   /* 0 = neutral shown, 1 = keyed arrow shown, 2 = keyed-hide shown (straight after a turn) */
+static DWORD cm_seq;                                   /* the key the shown keyed frame references (cm_kind 1 arrow, 2 keyed-hide) */
 static int  cm_near;                                   /* arrow: near=1 shows the pictograph, far=0 clears the HUD; neutral: the combined-text flag */
 static char cm_dist[64], cm_road[176];                 /* the shown frame's text, so the heartbeat repeats it verbatim */
 
@@ -404,9 +415,17 @@ static int hud_commit_arrow(DWORD seq, const char *dist, const char *road, int n
   fmt(cm_road, sizeof cm_road, "%s", road);
   return near ? hud_arrow(dist, road, seq) : hud_far(dist, road, seq);
 }
-static int hud_resend_committed(void)                  /* re-assert the shown frame verbatim: holds it on screen, and (for an arrow) its slot is already rasterized so the gate keeps passing it */
+static int hud_commit_hide(DWORD seq, const char *dist, const char *road, int near)   /* straight/arrive after a turn: hide the glyph on the arrow's own rasterized slot (near keeps the HUD text banner) */
+{
+  cm_kind = 2; cm_seq = seq; cm_near = near;
+  fmt(cm_dist, sizeof cm_dist, "%s", dist);
+  fmt(cm_road, sizeof cm_road, "%s", road);
+  return hud_hide(dist, road, near, seq);
+}
+static int hud_resend_committed(void)                  /* re-assert the shown frame verbatim: holds it on screen, and (for a keyed frame) its slot is already rasterized so the gate keeps passing it */
 {
   if (cm_kind == 1) return cm_near ? hud_arrow(cm_dist, cm_road, cm_seq) : hud_far(cm_dist, cm_road, cm_seq);
+  if (cm_kind == 2) return hud_hide(cm_dist, cm_road, cm_near, cm_seq);   /* keyed-hide (straight after a turn): glyph blanked on the arrow's own live slot */
   return hud_neutral(cm_dist, cm_road, cm_near);
 }
 
@@ -558,8 +577,11 @@ static DWORD hud_thread(void *unused)
         rv = hud_guide(sym, rdir, cdir, cdsp, pend_seq);
         LOG("[hud] guide seq=%u rv=%d tick=%u (holding the shown frame %+d ms)", pend_seq, rv, now, (int)HUD_SWITCH_MS);
         pending = 1; guide_at = frame_at = now;         /* the shown frame (old arrow, or the just-entered neutral) is untouched; the heartbeat below re-asserts it */
-      } else {                                          /* straight/arrive: the neutral passes unconditionally, so it replaces the arrow at once. No delete here - we never reap on a tick we change the shown frame; the stale arrow slot has no bearing on the neutral, and the next turn's reap collects it */
-        if (!just_entered) { int rv = hud_commit_neutral(u.distance, u.turn, near); LOG("[hud] straight: neutral rv=%d tick=%u", rv, now); }
+      } else {                                          /* straight/arrive: no turn glyph. With a rasterized keyed slot in hand (cm_kind 1 arrow or 2 keyed-hide) hide the glyph on THAT slot - same item structure, no gap - rather than swap to the unconditional neutral, whose two-fold structure change (leave the keyed path AND drop the glyph items) tears down under load. No delete here - we never reap on a tick we change the shown frame; the next turn's reap collects the slot */
+        if (!just_entered) {
+          if (cm_kind != 0) { int rv = hud_commit_hide(cm_seq, u.distance, u.turn, near); LOG("[hud] straight: keyed-hide seq=%u rv=%d tick=%u", cm_seq, rv, now); }
+          else              { int rv = hud_commit_neutral(u.distance, u.turn, near);      LOG("[hud] straight: neutral rv=%d tick=%u", rv, now); }
+        }
         pending = 0; frame_at = now;
       }
       last_sign = sign;
@@ -585,7 +607,12 @@ static DWORD hud_thread(void *unused)
         hud_commit_arrow(cm_seq, u.distance, u.turn, near); frame_at = now;
       }
     }
-    else if (text_changed || near != cm_near || now - frame_at >= HUD_REFRESH_MS) {   /* straight/arrive: no glyph; the neutral holds the nav layout (HUD text only when near) */
+    else if (cm_kind == 2) {                             /* keyed-hide: a straight/arrive following a turn, glyph blanked on the arrow's own rasterized slot. Re-assert on text/near change or the heartbeat - a repeated identical keyed frame does not re-render, so this stays smooth */
+      if (text_changed || near != cm_near || now - frame_at >= HUD_REFRESH_MS) {
+        hud_commit_hide(cm_seq, u.distance, u.turn, near); frame_at = now;
+      }
+    }
+    else if (text_changed || near != cm_near || now - frame_at >= HUD_REFRESH_MS) {   /* neutral (cm_kind 0): cold start or a straight with no rasterized slot; the unconditional neutral holds the nav layout (HUD text only when near) */
       hud_commit_neutral(u.distance, u.turn, near); frame_at = now;
     }
   }

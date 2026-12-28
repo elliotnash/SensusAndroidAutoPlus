@@ -124,11 +124,15 @@ last step was a straight — keeps holding the layout untouched; only once the n
 poll, but promotes slower under the app's load than on a bench, so the app waits a conservative margin) does it switch the arrow onto the new key, and only
 *then* delete the old key. The key only ever rises, so every guide draws a fresh glyph instead of silently keeping the old picture. The windshield goes
 previous arrow → (held) → the correct arrow, with no flash and no gap. A *neutral* frame — the distance and road as text, no arrow — passes the gate
-unconditionally (it depends on no glyph), so it can replace an arrow at once and is what a "continue straight" or an arrival shows. The direction is an angle field on the
+unconditionally (it depends on no glyph), but swapping to it *from* an arrow drops the layout the same way: the neutral both leaves the keyed
+path and changes the item structure, two changes the unit cannot draw in one frame under load, so for a beat it shows the old arrow again before the
+neutral lands. So a "continue straight" or an arrival that *follows a turn* instead hides the glyph on the arrow's own key — same key, same item
+structure, only the turn image blanked — which the unit draws with no gap; the bare neutral is used only when there is no arrow to hold onto (the
+first frame, or a straight after a straight). The direction is an angle field on the
 guide, in steps of 22.5 degrees clockwise from straight, snapped to the nearest glyph the unit has: straight, slight, normal and sharp to each side. An
 Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph to the roundabout class and points its exit arrow at the exit actually taken,
 from the phone's exit bearing — so the 2nd exit reads as straight through rather than a fixed turn; a U-turn, which has no glyph, takes the nearest sharp
-turn. A plain "continue straight" has no turn glyph either, so it simply holds the neutral layout. The arrow text is the same distance and road the driver
+turn. A plain "continue straight" has no turn glyph either, so it shows no arrow. The arrow text is the same distance and road the driver
 display shows. The arrow comes on only as the turn nears: the driver display keeps the turn the whole time, but the windshield arrow stays dark until the turn is
 close — and "close" reaches further ahead at speed, about 500 ft in town and up to a mile on the highway, judged from the car's GPS road speed (the distance to
 the turn comes from the phone, the speed from the IHU's GNSS feed). One frame drives both screens: which surface draws the arrow is set per-frame by one field
@@ -146,7 +150,11 @@ exits cleanly to the normal view. But a harder one returned and resisted several
 flash to the plain, non-navigation layout, sometimes with the old arrow reappearing after. A standalone test tile, built straight from the `DIMManager`
 reverse-engineering rather than from the app, reproduced it on the bench and pinned the cause: re-using one glyph key and re-drawing it in place leaves a frame
 where the key points at a half-drawn slot and the cluster falls out of the layout — load-dependent, which is why an idle bench stayed clean while the running app
-flashed. The same bench proved the rising-key cross-fade (above) clean across the transition. That is the current build, pending a confirming drive. A short grace,
+flashed. The same bench proved the rising-key cross-fade (above) clean across that turn-to-turn transition. A drive then surfaced a second, subtler case of the
+same fault at the *other* transition — a turn ending into a "continue straight" or an arrival — where swapping the arrow out for the bare neutral tore the
+layout down the same way under load (the old arrow flashing back for a beat before the neutral). The fix keeps it on the proven keyed path: a straight that
+follows a turn blanks only the turn image on the arrow's own key rather than swapping to the neutral, so the item structure never changes and nothing is
+torn down. That is the current build, pending a confirming drive. A short grace,
 added earlier, still holds the layout through brief drops of the phone's guidance (a reroute, a tap on the map, a transient non-guiding state) so they do not blink it,
 and the distance bands are tuned so the arrow does not flip off as the speed wavers at a band edge. Still rough or unproven: the guide is a real captured one with
 only its direction and key changed, and its lane markings are off for now (the lane count and arrays zeroed), to be filled from the phone next; and a U-turn shows
