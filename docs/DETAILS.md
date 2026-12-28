@@ -123,7 +123,8 @@ that holds the navigation layout with the distance and road as text but no arrow
 is ready the keyed *arrow* is dropped and the neutral holds, and the moment it is ready the arrow appears — so the windshield goes previous arrow → brief
 no-arrow → the correct arrow, never a wrong direction. The arrow is re-sent on a short heartbeat to keep the layout up. The direction is an angle field on the
 guide, in steps of 22.5 degrees clockwise from straight, snapped to the nearest glyph the unit has: straight, slight, normal and sharp to each side. An
-Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph to the roundabout class; a U-turn, which has no glyph, takes the nearest sharp
+Android Auto maneuver is mapped onto that angle; a roundabout switches the glyph to the roundabout class and points its exit arrow at the exit actually taken,
+from the phone's exit bearing — so the 2nd exit reads as straight through rather than a fixed turn; a U-turn, which has no glyph, takes the nearest sharp
 turn. A plain "continue straight" has no turn glyph either, so it simply holds the neutral layout. The arrow text is the same distance and road the driver
 display shows. The arrow comes on only as the turn nears: the driver display keeps the turn the whole time, but the windshield arrow stays dark until the turn is
 close — and "close" reaches further ahead at speed, about 500 ft in town and up to a mile on the highway, judged from the car's GPS road speed (the distance to
@@ -139,11 +140,13 @@ maneuver was sent and whether the server took it. Anything unexpected is cleared
 **How far it has got.** The mechanism was read out of `DIMManager.exe`, confirmed on a car (an XC60 of 2019, parked, engine on) with a separate test tool, and
 driven in the app. The first drive after an earlier rework fixed two problems — the arrow briefly flashed the previous turn's direction, and between turns the display
 fell out of the navigation layout — and later drives confirmed both, along with the clean exit at the end of a route: the display now leaves the navigation
-layout instead of sitting on "Calculating…". One rough edge survives those drives: an occasional one-frame blink at a turn (putting the arrow-less layout up
-before the glyph is swapped reduced it but has not killed it; it is being pinned alongside a full capture of the car's glyph table). Still rough or unproven: the
-distance bands that decide "close" want tuning on a drive; the guide is a real captured one with only its direction and key changed, and its lane markings are
-turned off for now (the lane count and arrays are zeroed), to be filled from the phone next; and a U-turn shows the nearest sharp turn (the real U-turn glyph is a
-separate maneuver class, not yet wired). If you try it, send the [log](#logs) with the `[hud]` lines.
+layout instead of sitting on "Calculating…". A logged drive then traced the occasional blink, and a once-seen fall back to the plain layout, to brief drops of
+the phone's guidance state mid-route (a reroute, a tap on the phone's map, or a transient non-guiding state it sends): the cluster is sticky, so tearing the layout
+down on the first such tick blinks it. The layout is now held through a short grace before any real teardown, and the distance bands were tuned from the same
+drive — the speed cut-offs raised, and "near" latched for the rest of a maneuver so the arrow cannot flip off as the speed wavers at a band edge — both pending a
+drive to confirm. Still rough or unproven: the guide is a real captured one with only its direction and key changed, and its lane markings are turned off for now
+(the lane count and arrays are zeroed), to be filled from the phone next; and a U-turn shows the nearest sharp turn (the real U-turn glyph is a separate maneuver
+class, not yet wired). If you try it, send the [log](#logs) with the `[hud]` lines.
 
 ## The small view
 Above the phone's picture, where the car itself takes the touches, stands the next turn while the phone guides (sign, distance, road), otherwise the song with its cover, otherwise the name of the app.

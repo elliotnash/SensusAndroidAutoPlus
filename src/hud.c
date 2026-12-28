@@ -43,8 +43,10 @@
  * The HUD turn DIRECTION is the ManeuverIcon field routeDir (word 72): a 22.5 deg/step angle clockwise from
  * straight, snapped to the nearest glyph - 0 straight, 2 slight right, 4 right, 6 sharp right, 10 sharp left,
  * 12 left, 14 slight left (180 deg / U-turn has no glyph). The maneuver CLASS is symbolType (word 70): 1 a
- * normal turn, 0x10 a roundabout. crossInfoDspDir (word 76) steers the cluster's own arrow on units that show
- * the TBT area on the driver display (this car shows a map there instead, so it is cosmetic here).
+ * normal turn, 0x10 a roundabout - whose routeDir is the EXIT arrow, taken from AA's exit bearing (exit 1/2/3 ~
+ * 90/180/270 deg, so heading change = 180 - angle), not a fixed exit. crossInfoDspDir (word 76) steers the
+ * cluster's own arrow on units that show the TBT area on the driver display (this car shows a map there instead,
+ * so it is cosmetic here).
  *
  * The transport is the proven one (RE'd on the car): take the queue mutex, write only when the queue is idle
  * (syncWord 0), lay the message down, raise the server's wake event, then run the 1->2->4->0 flip handshake
@@ -398,7 +400,7 @@ static int hud_delete_route(void)
 /* ---- an Android Auto maneuver -> the glyph fields. routeDir drives the HUD arrow; crossInfoDspDir drives the
  * cluster arrow on units that show the TBT area on the driver display. No HUD glyph exists for a U-turn, so it
  * takes the nearest sharp turn. ---- */
-static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
+static void map_dir(int sign, int exit_angle, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
 {
   *sym = 1;                                             /* normal-turn class */
   *cdir = 0;                                            /* a plain arrow, no drawn cross-roads */
@@ -415,8 +417,16 @@ static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
     case AA_SIGN_FORK_RIGHT:  *rdir = 2;  *cdsp = 1; break;   /* keep right */
     case AA_SIGN_FORK_LEFT:   *rdir = 14; *cdsp = 7; break;   /* keep left */
     case AA_SIGN_MERGE:       *rdir = 0;  *cdsp = 0; break;
-    case AA_SIGN_ROUND_RIGHT: *sym = 0x10; *rdir = 4;  *cdsp = 2; break;   /* roundabout class */
-    case AA_SIGN_ROUND_LEFT:  *sym = 0x10; *rdir = 12; *cdsp = 6; break;
+    case AA_SIGN_ROUND_RIGHT:                                              /* roundabout: point the exit arrow by AA's exit bearing, */
+    case AA_SIGN_ROUND_LEFT: {                                             /* not a fixed 90 deg. exit 1/2/3 ~ angle 90/180/270; heading change = 180 - angle */
+      *sym = 0x10;                                                         /* roundabout class */
+      if (exit_angle > 0) {
+        int hc = (sign == AA_SIGN_ROUND_RIGHT) ? 180 - exit_angle : exit_angle - 180;   /* degrees, + is right; mirrored where traffic circles the other way */
+        int steps = ((((hc * 2 + (hc >= 0 ? 22 : -22)) / 45) % 16) + 16) % 16;           /* -> 22.5 deg/step routeDir: 0 straight, 4 right, 12 left */
+        *rdir = (DWORD)steps; *cdsp = (DWORD)(steps / 2);
+      } else { *rdir = (sign == AA_SIGN_ROUND_RIGHT) ? 4u : 12u; *cdsp = (sign == AA_SIGN_ROUND_RIGHT) ? 2u : 6u; }   /* no angle given: a generic exit */
+      break;
+    }
     case AA_SIGN_THERE:       *rdir = 0;  *cdsp = 0; break;   /* arriving */
     case AA_SIGN_FERRY:
     default:                  *rdir = 0;  *cdsp = 0; break;
@@ -429,6 +439,11 @@ static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
  * flowing - it holds the nav layout and picks up the new glyph the instant it finishes rendering. */
 #define HUD_RENDER_MS  1200u
 #define HUD_REFRESH_MS  700u
+/* guidance can drop for a moment mid-route - a reroute, a tap on the phone's map, a transient non-guiding state
+ * the phone sends (AA 0x8003 state 2) - and the cluster is sticky, so tearing the nav layout down on the first
+ * such tick makes the windshield blink or fall back to the plain layout. Hold the last frame this long before a
+ * real deactivate; a brief drop then never shows, and a true guidance end still clears after the grace. */
+#define HUD_END_GRACE 3000u
 
 /* ---- how close a turn must be before the ARROW lights on the windshield, by road speed. The driver display
  * shows the turn the whole time (src/dim.c); the HUD, like the car's own navigation, raises the arrow only on
@@ -436,10 +451,10 @@ static void map_dir(int sign, DWORD *sym, DWORD *rdir, DWORD *cdir, DWORD *cdsp)
  * (car_speed_kmh, src/car.c); with no fix yet (-1) a middle distance is used. Tune the three bands to taste. */
 static int hud_near_m(int speed_kmh)
 {
-  if (speed_kmh < 0)  return 450;                      /* no GPS fix yet: a sensible middle distance */
-  if (speed_kmh < 50) return 150;                      /* town, under ~30 mph: about 500 ft */
-  if (speed_kmh < 90) return 500;                      /* arterial/rural, ~30-55 mph: about 0.3 mi */
-  return 1600;                                         /* highway, over ~55 mph: about 1 mile */
+  if (speed_kmh < 0)   return 500;                     /* no GPS fix yet: a sensible middle distance */
+  if (speed_kmh < 60)  return 150;                     /* town, up to ~37 mph: about 500 ft */
+  if (speed_kmh < 100) return 500;                     /* arterial/rural, ~37-62 mph: about 0.3 mi */
+  return 1600;                                         /* highway, over ~62 mph: about 1 mile */
 }
 
 /* ---- the thread ---- */
@@ -447,8 +462,8 @@ static DWORD hud_thread(void *unused)
 {
   static ui_state u;
   static char last_dist[64], last_road[176];
-  int active = 0, last_sign = -1, armed = 0, turning = 0, last_near = -1;
-  DWORD guide_at = 0, frame_at = 0;
+  int active = 0, last_sign = -1, armed = 0, turning = 0, last_near = -1, end_pending = 0;
+  DWORD guide_at = 0, frame_at = 0, end_at = 0;
   (void)unused;
 
   for (;; Sleep(300)) {
@@ -460,26 +475,33 @@ static DWORD hud_thread(void *unused)
     int want = u.stage == AA_RUNNING && u.guiding && sign;
 
     if (!want) {
-      if (active) { hud_deactivate(); active = 0; last_sign = -1; last_near = -1; last_dist[0] = last_road[0] = 0;
-                    LOG("[hud] guidance ended: the nav layout is deactivated"); }
+      if (active) {                                     /* don't tear the layout down on a momentary drop: wait out HUD_END_GRACE first */
+        if (!end_pending) { end_pending = 1; end_at = GetTickCount(); }
+        else if (GetTickCount() - end_at >= HUD_END_GRACE) {
+          hud_deactivate(); active = 0; last_sign = -1; last_near = -1; end_pending = 0; last_dist[0] = last_road[0] = 0;
+          LOG("[hud] guidance ended: the nav layout is deactivated");
+        }
+      }
       continue;
     }
+    end_pending = 0;                                     /* guidance is live again: cancel any pending end */
 
     int text_changed = !str_eq(u.distance, last_dist) || !str_eq(u.turn, last_road);
     int speed = car_speed_kmh();
     int near = u.distance_m >= 0 && u.distance_m <= hud_near_m(speed);   /* within arrow range for this speed */
+    if (active && sign == last_sign && last_near == 1) near = 1;         /* latch: once a turn is near, keep it near for the rest of this maneuver - the distance only shrinks as you approach, so a speed-band edge or a GPS wobble must never drop the arrow back off */
     DWORD now = GetTickCount();
 
     if (!active || sign != last_sign) {                 /* a new maneuver: clear the old glyph, guide, show neutral */
       DWORD sym, rdir, cdir, cdsp;
-      map_dir(sign, &sym, &rdir, &cdir, &cdsp);
+      map_dir(sign, u.exit_angle, &sym, &rdir, &cdir, &cdsp);
       LOG("[hud] maneuver %d -> symbolType %u routeDir %u; %s, %s (%d m, %d km/h, %s)", sign, sym, rdir, u.distance, u.turn, u.distance_m, speed, near ? "near" : "far");
       hud_neutral(u.distance, u.turn, near);            /* FIRST: the arrow-less nav layout (slot-independent, always passes) becomes the shown frame, masking the old arrow - so the delete below cannot flash an empty layout before it lands. If far, drop the HUD text too so the mask is already clear */
       hud_delete_route();                               /* now drop the stale glyph so a keyed arrow can't paint the old direction */
       hud_guide(sym, rdir, cdir, cdsp);                 /* start rasterizing the new glyph into the same slot, even while the turn is still too far to show the arrow */
       guide_at = frame_at = now;
       armed = 0;
-      turning = (rdir != 0);                            /* straight/merge/arrive have no turn glyph: stay on neutral */
+      turning = (rdir != 0 || sym != 1);                /* straight/merge/arrive have no turn glyph: stay on neutral. A roundabout (sym 0x10) always shows its glyph, even a straight-through exit */
       last_near = near;
       active = 1; last_sign = sign;
       fmt(last_dist, sizeof last_dist, "%s", u.distance);
